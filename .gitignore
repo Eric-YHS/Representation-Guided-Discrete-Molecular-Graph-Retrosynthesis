@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+dist/
+build/
+
+# Virtual environments
+venv/
+env/
+ENV/
+
+# IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Logs
+logs/
+*.log
+
+# PyTorch checkpoints
+checkpoints/
+lightning_logs/
+
+# Data files (可能很大)
+*.csv
+*.pkl
+*.pth
+*.pt
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Temporary files
+*.tmp
+~*
