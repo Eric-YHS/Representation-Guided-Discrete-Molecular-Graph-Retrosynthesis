@@ -12,12 +12,16 @@ build/
 venv/
 env/
 ENV/
+.venv/
 
 # IDEs
 .vscode/
 .idea/
 *.swp
 *.swo
+
+# Local agent/editor configs
+.claude/
 
 # Logs
 logs/
@@ -26,12 +30,48 @@ logs/
 # PyTorch checkpoints
 checkpoints/
 lightning_logs/
+*.ckpt
 
 # Data files (可能很大)
 *.csv
 *.pkl
 *.pth
 *.pt
+*.npy
+*.npz
+*.h5
+*.hdf5
+*.sqlite
+*.db
+
+# Large archives / exports
+*.tar
+*.tar.gz
+*.tgz
+*.zip
+*.7z
+*.rar
+embeddings.tar
+
+# Project data/artifacts (root-level)
+/data/
+/datasets/
+/trajectory_data/
+/trajectory_data_pca/
+/rerank_results
+/NO_ALIGN.pdf
+
+# Optional third-party copies (avoid pushing datasets/weights)
+/RetroBridge_base/
+/Uni-RXN-official-master/RARB datasets/
+/Uni-RXN-official-master/dataset/
+/Uni-RXN-official-master/Uni-RXN-official-master#*/
+
+# Tool caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
 
 # OS
 .DS_Store

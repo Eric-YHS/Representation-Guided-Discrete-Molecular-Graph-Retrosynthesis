@@ -65,22 +65,28 @@ class RetroBridgeDataset(InMemoryDataset):
             self.processed_paths[self.file_idx])
 
         if swap:
+            original_data = self.data
+            original_slices = self.slices
             self.data = Data(
-                x=self.data.p_x, edge_index=self.data.p_edge_index, edge_attr=self.data.p_edge_attr,
-                p_x=self.data.x, p_edge_index=self.data.edge_index, p_edge_attr=self.data.edge_attr,
-                y=self.data.y, idx=self.data.idx, r_smiles=self.data.p_smiles, p_smiles=self.data.r_smiles,
+                x=original_data.p_x, edge_index=original_data.p_edge_index, edge_attr=original_data.p_edge_attr,
+                p_x=original_data.x, p_edge_index=original_data.edge_index, p_edge_attr=original_data.edge_attr,
+                y=original_data.y, idx=original_data.idx, r_smiles=original_data.p_smiles, p_smiles=original_data.r_smiles,
+                product_order=original_data.product_order,
+                reactant_order=original_data.reactant_order,
             )
             self.slices = {
-                'x': self.slices['p_x'],
-                'edge_index': self.slices['p_edge_index'],
-                'edge_attr': self.slices['p_edge_attr'],
-                'y': self.slices['y'],
-                'idx': self.slices['idx'],
-                'p_x': self.slices['x'],
-                'p_edge_index': self.slices['edge_index'],
-                'p_edge_attr': self.slices['edge_attr'],
-                'r_smiles': self.slices['p_smiles'],
-                'p_smiles': self.slices['r_smiles'],
+                'x': original_slices['p_x'],
+                'edge_index': original_slices['p_edge_index'],
+                'edge_attr': original_slices['p_edge_attr'],
+                'y': original_slices['y'],
+                'idx': original_slices['idx'],
+                'p_x': original_slices['x'],
+                'p_edge_index': original_slices['edge_index'],
+                'p_edge_attr': original_slices['edge_attr'],
+                'r_smiles': original_slices['p_smiles'],
+                'p_smiles': original_slices['r_smiles'],
+                'product_order': original_slices['product_order'],
+                'reactant_order': original_slices['reactant_order'],
             }
 
     @property
@@ -92,11 +98,34 @@ class RetroBridgeDataset(InMemoryDataset):
 
     @property
     def raw_file_names(self):
-        return ['uspto50k_train.csv', 'uspto50k_val.csv', 'uspto50k_test.csv']
+        default = ['uspto50k_train.csv', 'uspto50k_val.csv', 'uspto50k_test.csv']
+        scaffold = [
+            'uspto50k_train_scaffold.csv',
+            'uspto50k_val_scaffold.csv',
+            'uspto50k_test_scaffold.csv',
+        ]
+
+        if all(os.path.exists(os.path.join(self.raw_dir, f)) for f in default):
+            return default
+        if all(os.path.exists(os.path.join(self.raw_dir, f)) for f in scaffold):
+            return scaffold
+        return default
 
     @property
     def split_file_name(self):
-        return ['uspto50k_train.csv', 'uspto50k_val.csv', 'uspto50k_test.csv']
+        # Keep split selection consistent with raw_file_names.
+        default = ['uspto50k_train.csv', 'uspto50k_val.csv', 'uspto50k_test.csv']
+        scaffold = [
+            'uspto50k_train_scaffold.csv',
+            'uspto50k_val_scaffold.csv',
+            'uspto50k_test_scaffold.csv',
+        ]
+
+        if all(os.path.exists(os.path.join(self.raw_dir, f)) for f in default):
+            return default
+        if all(os.path.exists(os.path.join(self.raw_dir, f)) for f in scaffold):
+            return scaffold
+        return default
 
     @property
     def split_paths(self):
@@ -154,6 +183,36 @@ class RetroBridgeDataset(InMemoryDataset):
                 print(f'Error processing molecule {i}: {e}')
                 continue
 
+            # Build mapping from dataset (pre-shuffle) indices to RDKit atom order
+            product_order = torch.full((r_num_nodes,), -1, dtype=torch.long)
+            reactant_order = torch.full((r_num_nodes,), -1, dtype=torch.long)
+            missing_map_number = False
+            for rdkit_idx, atom in enumerate(pmol.GetAtoms()):
+                map_num = atom.GetAtomMapNum()
+                if map_num not in mapping:
+                    missing_map_number = True
+                    break
+                mapped_idx = mapping[map_num]
+                if mapped_idx >= r_num_nodes:
+                    missing_map_number = True
+                    break
+                product_order[mapped_idx] = rdkit_idx
+            if not missing_map_number:
+                for rdkit_idx, atom in enumerate(rmol.GetAtoms()):
+                    map_num = atom.GetAtomMapNum()
+                    if map_num not in mapping:
+                        missing_map_number = True
+                        break
+                    mapped_idx = mapping[map_num]
+                    if mapped_idx >= r_num_nodes:
+                        missing_map_number = True
+                        break
+                    reactant_order[mapped_idx] = rdkit_idx
+
+            if missing_map_number:
+                print(f'Warning: skipping molecule {i} due to unmatched atom-map numbers between reactants and product.')
+                continue
+
             if self.stage in ['train', 'val']:
                 assert len(p_x) == len(r_x)
 
@@ -183,6 +242,9 @@ class RetroBridgeDataset(InMemoryDataset):
                 p_edge_index, p_edge_attr = self.sort_edges(
                     p_edge_index, p_edge_attr, r_num_nodes)
 
+                product_order = product_order[new2old_idx]
+                reactant_order = reactant_order[new2old_idx]
+
                 product_mask = ~(p_x[:, -1].bool()).squeeze()
                 assert torch.allclose(r_x[product_mask], p_x[product_mask])
 
@@ -191,6 +253,8 @@ class RetroBridgeDataset(InMemoryDataset):
                 x=r_x, edge_index=r_edge_index, edge_attr=r_edge_attr, y=y, idx=i,
                 p_x=p_x, p_edge_index=p_edge_index, p_edge_attr=p_edge_attr,
                 r_smiles=reactants_smi, p_smiles=product_smi,
+                product_order=product_order.clone(),
+                reactant_order=reactant_order.clone(),
             )
 
             data_list.append(data)

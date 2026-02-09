@@ -15,23 +15,47 @@ import argparse
 import torch
 
 from datetime import datetime
+import re
 
 # 优化Tensor Core性能
 torch.set_float32_matmul_precision('medium')
 
 
 def find_last_checkpoint(checkpoints_dir):
-    if 'last.ckpt' in os.listdir(checkpoints_dir):
-        return os.path.join(checkpoints_dir, 'last.ckpt')
+    """
+    查找最近保存的检查点。如果不存在任何可用检查点，返回 None。
+    优先顺序：
+      1. checkpoints_dir/last.ckpt
+      2. checkpoints_dir/top_5_accuracy 中按 epoch 最大排序
+      3. checkpoints_dir/top_1_accuracy 中按 epoch 最大排序
+    """
+    last_ckpt_path = os.path.join(checkpoints_dir, 'last.ckpt')
+    if os.path.isfile(last_ckpt_path):
+        return last_ckpt_path
 
-    top_5_checkpoints_dir = os.path.join(checkpoints_dir, 'top_5_accuracy')
-    epoch2fname = [
-        (int(fname.split('_')[0].split('=')[1]), fname)
-        for fname in os.listdir(top_5_checkpoints_dir)
-        if fname.endswith('.ckpt')
-    ]
-    latest_fname = max(epoch2fname, key=lambda t: t[0])[1]
-    return os.path.join(top_5_checkpoints_dir, latest_fname)
+    candidate_paths = []
+    epoch_pattern = re.compile(r'epoch[=\-]?(\d+)')
+    for subdir in ('top_5_accuracy', 'top_1_accuracy'):
+        ckpt_dir = os.path.join(checkpoints_dir, subdir)
+        if not os.path.isdir(ckpt_dir):
+            continue
+        for fname in os.listdir(ckpt_dir):
+            if not fname.endswith('.ckpt'):
+                continue
+            match = epoch_pattern.search(fname)
+            epoch = int(match.group(1)) if match else None
+            full_path = os.path.join(ckpt_dir, fname)
+            mtime = os.path.getmtime(full_path)
+            candidate_paths.append((epoch, mtime, full_path))
+
+    if not candidate_paths:
+        return None
+
+    # 先按 epoch 排序，其次按修改时间排序
+    candidate_paths.sort(key=lambda item: (
+        -1 if item[0] is None else item[0], item[1]
+    ), reverse=True)
+    return candidate_paths[0][2]
 
 
 def main(args):
@@ -115,6 +139,8 @@ def main(args):
             chains_to_save=args.chains_to_save,
             number_chain_steps_to_save=args.number_chain_steps_to_save,
             fix_product_nodes=args.fix_product_nodes,
+            node_alignment_layer=args.node_alignment_layer,
+            embeddings_dir=getattr(args, 'embeddings_dir', 'embeddings'),
             loss_type=args.loss_type,
         )
     elif args.model == 'DiGress':
@@ -224,8 +250,11 @@ def main(args):
         print(f'No checkpoint was passed – training from scratch')
     else:
         last_checkpoint = find_last_checkpoint(checkpoints_dir)
-        print(
-            f'Training will be resumed from the latest checkpoint {last_checkpoint}')
+        if last_checkpoint is None:
+            print('Resume 模式下未找到任何 checkpoint，将从头开始训练。')
+        else:
+            print(
+                f'Training will be resumed from the latest checkpoint {last_checkpoint}')
 
     print('Start training')
     trainer.fit(model=model,  datamodule=datamodule, ckpt_path=last_checkpoint)

@@ -132,61 +132,47 @@ def run_forward_model(translator, translator_opt, reactants):
 
 
 def compute_topk_metrics(df, topk):
-    """Return coverage and accuracy percentages for each k."""
+    """
+    Compute Top-k coverage/accuracy per product after:
+      1) Deduplicating predictions by canonical SMILES.
+      2) Ranking unique predictions by frequency (tie-breaker: earliest sample_idx/rank/index).
+    Coverage and accuracy are identical here (product-level hit rate).
+    """
     coverage_hits = defaultdict(int)
-    accuracy_totals = dict((k, {"correct": 0, "total": 0}) for k in topk)
-
     total_products = df["product"].nunique()
+
     grouped = df.groupby("product", sort=False)
-
     for _, group in grouped:
-        counts = group.groupby("pred_canonical").size()
-        any_correct = group.groupby("pred_canonical")["is_correct"].max()
-        first_pred = group.groupby("pred_canonical")["pred"].first()
-        if "score" in group.columns:
-            best_score = group.groupby("pred_canonical")["score"].max()
+        if group.empty:
+            continue
+
+        freq = group.groupby("pred_canonical").size()
+        any_correct = group.groupby("pred_canonical")["is_correct"].any()
+
+        if "sample_idx" in group.columns:
+            tie_breaker = group.groupby("pred_canonical")["sample_idx"].min()
+        elif "rank" in group.columns:
+            tie_breaker = group.groupby("pred_canonical")["rank"].min()
         else:
-            best_score = pd.Series(0.0, index=counts.index)
-        best_score = best_score.reindex(counts.index, fill_value=0.0)
+            tie_breaker = group.groupby("pred_canonical").apply(lambda g: g.index.min())
 
-        aggregated = pd.DataFrame(
-            {
-                "frequency": counts,
-                "any_correct": any_correct,
-                "first_pred": first_pred,
-                "best_score": best_score,
-            }
-        ).reset_index()
-
-        aggregated = aggregated.sort_values(
-            by=["frequency", "best_score", "first_pred"],
-            ascending=[False, False, True],
+        order = (
+            pd.DataFrame({"freq": freq, "correct": any_correct, "tie": tie_breaker})
+            .sort_values(["freq", "tie"], ascending=[False, True], kind="mergesort")
         )
-        correctness = aggregated["any_correct"].tolist()
-
-        for idx, is_correct in enumerate(correctness, start=1):
-            for k in topk:
-                if idx <= k:
-                    accuracy_totals[k]["total"] += 1
-                    if is_correct:
-                        accuracy_totals[k]["correct"] += 1
+        correctness = order["correct"].tolist()
 
         for k in topk:
             k_index = min(k, len(correctness))
             if k_index and any(correctness[:k_index]):
                 coverage_hits[k] += 1
 
-    coverage = dict(
-        (k, (coverage_hits[k] / total_products) * 100 if total_products else 0.0)
+    coverage = {
+        k: (coverage_hits[k] / total_products) * 100 if total_products else 0.0
         for k in topk
-    )
-    accuracy = {}
-    for k in topk:
-        totals = accuracy_totals[k]
-        if totals["total"]:
-            accuracy[k] = (totals["correct"] / float(totals["total"])) * 100
-        else:
-            accuracy[k] = 0.0
+    }
+    # Product-level accuracy equals coverage in this setup.
+    accuracy = dict(coverage)
     return coverage, accuracy
 
 

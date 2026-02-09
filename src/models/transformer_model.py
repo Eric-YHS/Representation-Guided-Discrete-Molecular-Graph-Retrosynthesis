@@ -271,12 +271,13 @@ class GraphTransformer(nn.Module):
 
         # Store intermediate outputs if requested
         intermediate_outputs = {}
-        
+
         for i, layer in enumerate(self.tf_layers):
             X, E, y = layer(X, E, y, node_mask)
-            # Capture layer 2 and layer 4 outputs (0-indexed: layer 1 and layer 3)
-            if return_intermediate_outputs and i in [1, 3]:
-                intermediate_outputs[f'layer_{i+1}_y'] = y.clone()
+            if return_intermediate_outputs:
+                layer_idx = i + 1
+                if layer_idx in (2, 3, 4):
+                    intermediate_outputs[f'layer_{layer_idx}_X'] = X.clone()
 
         X = self.mlp_out_X(X)
         E = self.mlp_out_E(E)

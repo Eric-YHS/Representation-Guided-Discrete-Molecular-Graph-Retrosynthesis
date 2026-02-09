@@ -114,6 +114,7 @@ def main(args):
         chains_to_save=args.chains_to_save,
         number_chain_steps_to_save=args.number_chain_steps_to_save,
         fix_product_nodes=args.fix_product_nodes,
+        node_alignment_layer=args.node_alignment_layer,
         loss_type=args.loss_type,
     )
 

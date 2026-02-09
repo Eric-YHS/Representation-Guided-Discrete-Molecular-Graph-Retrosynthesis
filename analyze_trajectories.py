@@ -69,6 +69,27 @@ def prepare_runtime_args(args, defaults: Dict[str, object]):
     setattr(config_args, 'config', args.config)
     return config_args
 
+
+def load_react_node_embeddings(mode: str, emb_dir: str, n_components: int = 256) -> torch.Tensor:
+    """
+    Load precomputed reactant node embeddings (PCA->L2). Expects files named like:
+      react_nodes_{n_components}_{split}.pt
+    """
+    split = {'train': 'train', 'val': 'val', 'test': 'test'}[mode]
+    path = os.path.join(emb_dir, f'react_nodes_{n_components}_{split}.pt')
+    if not os.path.exists(path):
+        raise FileNotFoundError(
+            f"Reactant node embeddings not found for split '{mode}'. "
+            f"Expected: {path}. Please generate node-level embeddings and PCA ({n_components}d)."
+        )
+    embeddings = torch.load(path, map_location='cpu')
+    if not isinstance(embeddings, (list, tuple, torch.Tensor)):
+        raise RuntimeError(f"Unexpected format in {path}; expected list/tuple or Tensor.")
+    if isinstance(embeddings, (list, tuple)):
+        # list of per-sample tensors with variable #nodes
+        return embeddings
+    return embeddings
+
 def resolve_torch_device(device_spec) -> torch.device:
     """Normalize various user-friendly device strings into a torch.device."""
     if isinstance(device_spec, torch.device):
@@ -590,6 +611,129 @@ def score_trajectories(trajectory_data, prod_embeddings, model, device, limit_it
     if df.empty:
         return df
 
+    # Add placeholder columns expected by augment_dataframe_with_scores but unavailable in node-mode
+    placeholder_cols = [
+        'score_original',
+        'score_A_prod_alignment',
+        'score_B_internal_consistency',
+        'score_traj_avg',
+        'score_traj_max',
+        'score_traj_decay_mean_90',
+        'score_traj_decay_mean_95',
+    ]
+    for col in placeholder_cols:
+        if col not in df.columns:
+            df[col] = 0.0
+
+    df['frequency_count'] = df.groupby(['product', 'pred'])['pred'].transform('count')
+    df['product_sample_count'] = df.groupby('product')['pred'].transform('count')
+    denom = df['product_sample_count'].replace(0, np.nan)
+    df['frequency_prob'] = (df['frequency_count'] / denom).fillna(0.0)
+
+    df = augment_dataframe_with_scores(df)
+    return df
+
+
+def score_trajectories_node(trajectory_data, react_node_embeddings, model, device, limit_items=None):
+    """
+    Node-alignment version of trajectory scoring.
+    Uses saved node_repr from trajectories and reactant node embeddings to compute per-sample cosine scores.
+    """
+    node_mlp = model.node_alignment_mlp.to(device)
+    node_mlp.eval()
+
+    results = []
+    total_entries = len(trajectory_data)
+    if limit_items is not None:
+        total_entries = min(total_entries, limit_items)
+
+    missing_target_warned = False
+
+    with torch.no_grad():
+        for idx in tqdm(range(total_entries), desc='Scoring trajectories (node)'):
+            if idx >= len(react_node_embeddings):
+                if not missing_target_warned:
+                    print(f"Warning: node embeddings shorter than trajectories ({len(react_node_embeddings)} < {len(trajectory_data)}); truncating.")
+                    missing_target_warned = True
+                break
+
+            entry = trajectory_data[idx]
+            target_nodes = react_node_embeddings[idx]
+            if target_nodes is None:
+                continue
+            target_nodes = target_nodes.to(device)
+            target_len = target_nodes.shape[0]
+            target_nodes = F.normalize(target_nodes, dim=-1, eps=1e-8)
+
+            prod_smi = entry.get('product_smiles', '')
+            true_smi = entry.get('true_reactant_smiles', '')
+            samples = entry.get('samples', [])
+
+            for sample_idx, sample in enumerate(samples):
+                pred_smi = sample.get('predicted_reactant_smiles', 'INVALID')
+                if pred_smi in (None, 'INVALID'):
+                    continue
+                node_repr = sample.get('node_repr', None)
+                if node_repr is None:
+                    continue
+                node_repr = node_repr.to(device).float()
+
+                mask = (node_repr.abs().sum(dim=-1) > 0)
+                if mask.sum() == 0:
+                    continue
+
+                pred_nodes = node_repr[mask]
+                pred_nodes_aligned = F.normalize(node_mlp(pred_nodes), dim=-1, eps=1e-8)
+                min_len = min(pred_nodes_aligned.shape[0], target_len)
+                if min_len == 0:
+                    continue
+
+                pred_use = pred_nodes_aligned[:min_len]
+                target_use = target_nodes[:min_len]
+                node_cos = F.cosine_similarity(pred_use, target_use, dim=-1)
+
+                score_last = float(node_cos.mean().item())
+                # We only saved the final-step node_repr, so reuse它 for tail-related stats.
+                tail_score = score_last
+
+                record = {
+                    'trajectory_index': idx,
+                    'sample_idx': sample_idx,
+                    'product': prod_smi,
+                    'pred': pred_smi,
+                    'true': true_smi,
+                    'score_traj_last': score_last,
+                    'score_traj_tailmean_5': tail_score,
+                    'score_traj_tailmean_10': tail_score,
+                    'score_traj_tailmean_20': tail_score,
+                    'score_traj_tailmean_50': tail_score,
+                    'score_traj_tailmean_100': tail_score,
+                    'score_traj_tailmax_5': tail_score,
+                    'score_traj_tailmax_10': tail_score,
+                    'score_traj_tailmax_20': tail_score,
+                    'score_traj_tailmax_50': tail_score,
+                    'score_traj_tailmax_100': tail_score,
+                }
+                results.append(record)
+
+    df = pd.DataFrame(results)
+    if df.empty:
+        return df
+
+    # Add placeholder columns expected by augment_dataframe_with_scores but absent in node-mode
+    placeholder_cols = [
+        'score_original',
+        'score_A_prod_alignment',
+        'score_B_internal_consistency',
+        'score_traj_avg',
+        'score_traj_max',
+        'score_traj_decay_mean_90',
+        'score_traj_decay_mean_95',
+    ]
+    for col in placeholder_cols:
+        if col not in df.columns:
+            df[col] = 0.0
+
     df['frequency_count'] = df.groupby(['product', 'pred'])['pred'].transform('count')
     df['product_sample_count'] = df.groupby('product')['pred'].transform('count')
     denom = df['product_sample_count'].replace(0, np.nan)
@@ -614,21 +758,33 @@ def main(raw_args, defaults):
         raise ValueError('Trajectory file must contain a list of trajectory entries.')
 
     datamodule, dataset_infos = create_datamodule(args)
-    cached_embeddings = prepare_and_cache_embeddings(args.embeddings_dir, n_components=64, force_recompute=False)
-    prod_embeddings = select_product_embeddings(args.mode, cached_embeddings, args.embeddings_dir)
-
-    if len(prod_embeddings) < len(trajectory_data):
-        print(f"Warning: embeddings ({len(prod_embeddings)}) shorter than trajectory entries ({len(trajectory_data)}).")
-
     model = build_model(args, dataset_infos, datamodule)
 
-    df = score_trajectories(
-        trajectory_data=trajectory_data,
-        prod_embeddings=prod_embeddings,
-        model=model,
-        device=args.torch_device,
-        limit_items=args.limit_items,
-    )
+    if args.use_node_embeddings:
+        react_node_embeddings = load_react_node_embeddings(args.mode, args.embeddings_dir, n_components=args.node_emb_dim)
+        if len(react_node_embeddings) < len(trajectory_data):
+            print(f"Warning: node embeddings ({len(react_node_embeddings)}) shorter than trajectory entries ({len(trajectory_data)}).")
+        df = score_trajectories_node(
+            trajectory_data=trajectory_data,
+            react_node_embeddings=react_node_embeddings,
+            model=model,
+            device=args.torch_device,
+            limit_items=args.limit_items,
+        )
+    else:
+        cached_embeddings = prepare_and_cache_embeddings(args.embeddings_dir, n_components=64, force_recompute=False)
+        prod_embeddings = select_product_embeddings(args.mode, cached_embeddings, args.embeddings_dir)
+
+        if len(prod_embeddings) < len(trajectory_data):
+            print(f"Warning: embeddings ({len(prod_embeddings)}) shorter than trajectory entries ({len(trajectory_data)}).")
+
+        df = score_trajectories(
+            trajectory_data=trajectory_data,
+            prod_embeddings=prod_embeddings,
+            model=model,
+            device=args.torch_device,
+            limit_items=args.limit_items,
+        )
 
     os.makedirs(os.path.dirname(args.output_csv) or '.', exist_ok=True)
     df.to_csv(args.output_csv, index=False)
@@ -665,6 +821,10 @@ if __name__ == '__main__':
     parser.add_argument('--chains_to_save', type=int, default=None)
     parser.add_argument('--number_chain_steps_to_save', type=int, default=1)
     parser.add_argument('--limit_items', type=int, default=None, help='Optional cap on number of trajectory entries to score.')
+    parser.add_argument('--use_node_embeddings', action='store_true',
+                        help='Score trajectories in node-alignment space (requires react_nodes_{dim}_{split}.pt).')
+    parser.add_argument('--node_emb_dim', type=int, default=256,
+                        help='Dimension of node embeddings to load (e.g., 256 for react_nodes_256_{split}.pt).')
 
     defaults = {}
     for action in parser._actions:

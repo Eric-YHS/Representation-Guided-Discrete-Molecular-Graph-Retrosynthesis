@@ -136,6 +136,7 @@ def run_sampling(
 
         batch_mol_samples = [[] for _ in range(bs)]
         batch_traj_samples = [[] for _ in range(bs)]
+        batch_node_repr_samples = [[] for _ in range(bs)] if args.save_node_repr else None
 
         for sample_idx in range(group_size):
             outputs = model.sample_batch(
@@ -148,13 +149,20 @@ def run_sampling(
                 sample_idx=sample_idx,
                 save_true_reactants=True,
                 use_one_hot=False,
+                return_node_repr=args.save_node_repr,
             )
-            pred_molecule_list, true_molecule_list, products_list, _, _, _, trajectories = outputs
+            if args.save_node_repr:
+                pred_molecule_list, true_molecule_list, products_list, _, _, _, trajectories, node_reprs = outputs
+            else:
+                pred_molecule_list, true_molecule_list, products_list, _, _, _, trajectories = outputs
 
             for mol_idx in range(bs):
                 batch_mol_samples[mol_idx].append(pred_molecule_list[mol_idx])
                 batch_traj_samples[mol_idx].append(
                     trajectories[mol_idx].detach().cpu())
+                if args.save_node_repr:
+                    batch_node_repr_samples[mol_idx].append(
+                        node_reprs[mol_idx].detach().cpu())
 
             if sample_idx == 0:
                 ground_truth = true_molecule_list
@@ -193,10 +201,13 @@ def run_sampling(
                 )
                 pred_smi = Chem.MolToSmiles(
                     pred_mol_rdkit) if pred_mol_rdkit else 'INVALID'
-                samples.append({
+                sample_entry = {
                     'predicted_reactant_smiles': pred_smi,
                     'trajectory': batch_traj_samples[mol_idx][sample_idx],
-                })
+                }
+                if args.save_node_repr:
+                    sample_entry['node_repr'] = batch_node_repr_samples[mol_idx][sample_idx]
+                samples.append(sample_entry)
 
             results_list.append({
                 'original_index': original_indices[mol_idx],
@@ -350,6 +361,8 @@ if __name__ == '__main__':
     parser.add_argument('--number_chain_steps_to_save', type=int, default=1)
     parser.add_argument('--limit_batches', type=int, default=None)
     parser.add_argument('--limit_items', type=int, default=None)
+    parser.add_argument('--save_node_repr', action='store_true',
+                        help='Store node-level representations (aligned layer) for each sample in the trajectory .pt.')
 
     parsed_args = parser.parse_args()
     main(parsed_args)

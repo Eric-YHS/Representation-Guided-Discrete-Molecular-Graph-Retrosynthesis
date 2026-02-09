@@ -1,4 +1,4 @@
-import torch
+﻿import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import pytorch_lightning as pl
@@ -9,11 +9,12 @@ from src.frameworks.noise_schedule import InterpolationTransition, PredefinedNoi
 from src.frameworks import diffusion_utils
 from src.metrics.train_metrics import TrainLossDiscrete, TrainLossVLB
 from src.metrics.sampling_metrics import compute_retrosynthesis_metrics
-from src.models.transformer_model import GraphTransformer, AlignmentMLP, WeightScheduler
+from src.models.transformer_model import GraphTransformer, AlignmentMLP
 from src.alignment.pca_utils import prepare_and_cache_embeddings
 
 from sklearn.metrics import roc_auc_score
 from tqdm import tqdm
+from torch_geometric.utils import to_dense_batch
 
 from pdb import set_trace
 
@@ -49,6 +50,8 @@ class MarkovBridge(pl.LightningModule):
             chains_to_save,
             number_chain_steps_to_save,
             fix_product_nodes=False,
+            node_alignment_layer=2,
+            embeddings_dir: str = 'embeddings',
             loss_type='cross_entropy',
     ):
 
@@ -125,6 +128,8 @@ class MarkovBridge(pl.LightningModule):
             'lambda_train': lambda_train,
             'use_context': use_context,
             'fix_product_nodes': fix_product_nodes,
+            'node_alignment_layer': node_alignment_layer,
+            'embeddings_dir': embeddings_dir,
             'loss_type': loss_type,
         }
         self.save_hyperparameters(basic_hparams)
@@ -144,76 +149,145 @@ class MarkovBridge(pl.LightningModule):
 
         self.fix_product_nodes = fix_product_nodes
         self.loss_type = loss_type
+        self.node_alignment_layer = node_alignment_layer
+        self._reported_alignment_check = False
 
-        # Initialize alignment components (64->128->128->64)
-        self.alignment_mlp1 = AlignmentMLP(
-            input_dim=hidden_dims['dy'], hidden_dims=[128, 128], output_dim=64)
-        self.alignment_mlp2 = AlignmentMLP(
-            input_dim=hidden_dims['dy'], hidden_dims=[128, 128], output_dim=64)
-        self.weight_scheduler = WeightScheduler(
-            max_steps=diffusion_steps, final_w=0.6)
+        # Node-level alignment (dx -> 512 -> 512 -> 256)
+        self.node_alignment_mlp = AlignmentMLP(
+            input_dim=hidden_dims['dx'], hidden_dims=[512, 512], output_dim=256)
+        self.node_alignment_weight = 0.5
 
-        # Prepare PCA(whitened)->L2 embeddings for alignment (train/val)
         embeds = prepare_and_cache_embeddings(
-            'embeddings', n_components=64, force_recompute=False)
-        self.prod_embeddings_train_64 = embeds['prod_train']
-        self.react_embeddings_train_64 = embeds['react_train']
-        self.prod_embeddings_val_64 = embeds['prod_val']
-        self.react_embeddings_val_64 = embeds['react_val']
+            embeddings_dir,
+            n_components=256,
+            force_recompute=False,
+            include_nodes=True,
+            include_cls=False,
+        )
+        if 'react_nodes_train' not in embeds or 'react_nodes_val' not in embeds:
+            missing = [key for key in ['react_nodes_train', 'react_nodes_val'] if key not in embeds]
+            raise RuntimeError(
+                f"Expected reactant node embeddings missing from prepare_and_cache_embeddings output: {missing}"
+            )
+        self.react_node_embeddings_train = embeds['react_nodes_train']
+        self.react_node_embeddings_val = embeds['react_nodes_val']
 
-    def compute_alignment_loss(self, layer2_y, layer4_y, batch_indices, current_step):
+    def compute_reactant_alignment_loss(self, layer_X, batch_indices, node_mask, reactant_X, reactant_order):
         """
-        Compute alignment loss using cosine similarity between MLP outputs and embeddings.
+        Compute node-level alignment loss between transformer node embeddings and pre-computed reactant targets.
 
         Args:
-            layer2_y: Output from layer 2 (for product alignment)
-            layer4_y: Output from layer 4 (for reactant alignment)
-            batch_indices: Indices of samples in the batch
-            current_step: Current diffusion step for weight scheduling
+            layer_X: Tensor of shape (bs, n, dx) from the selected transformer layer.
+            batch_indices: Tensor of shape (bs,) with dataset indices.
+            node_mask: Tensor of shape (bs, n) indicating nodes kept after padding.
+            reactant_X: Tensor of shape (bs, n, d_in) with original reactant features (used to detect dummy nodes).
+            reactant_order: Tensor of shape (bs, n) mapping dataset node positions to RDKit atom order.
 
         Returns:
-            tuple: (mlp1_loss, mlp2_loss, total_alignment_loss, w)
+            tuple: (loss, cos_mean) where loss is a scalar tensor and cos_mean is the mean cosine similarity.
         """
-        # Ensure indices on CPU for CPU-stored targets
+        if layer_X is None:
+            raise RuntimeError("layer_X is required for node alignment but was None.")
+        if self.training and self.react_node_embeddings_train is None:
+            raise RuntimeError("Training reactant node embeddings not loaded. Ensure prepare_and_cache_embeddings provides them.")
+        if (not self.training) and self.react_node_embeddings_val is None:
+            raise RuntimeError("Validation reactant node embeddings not loaded. Ensure prepare_and_cache_embeddings provides them.")
+        if reactant_order is None:
+            raise RuntimeError("Reactant order tensor is required for node alignment but was None.")
+
         batch_indices_cpu = batch_indices.detach().to('cpu').long().view(-1)
+        target_store = self.react_node_embeddings_train if self.training else self.react_node_embeddings_val
 
-        # Get dynamic weights
-        mlp1_weight, mlp2_weight, w = self.weight_scheduler.get_weights(
-            current_step)
+        device = layer_X.device
+        reactant_order = reactant_order.to(device=device, dtype=torch.long)
 
-        # Get corresponding PCA(64d, whitened, L2) embeddings per split
-        if self.training:
-            prod_emb = self.prod_embeddings_train_64[batch_indices_cpu].to(
-                layer2_y.device)
-            react_emb = self.react_embeddings_train_64[batch_indices_cpu].to(
-                layer4_y.device)
-        else:
-            prod_emb = self.prod_embeddings_val_64[batch_indices_cpu].to(
-                layer2_y.device)
-            react_emb = self.react_embeddings_val_64[batch_indices_cpu].to(
-                layer4_y.device)
+        reactant_X = reactant_X.detach().to(layer_X.device)
+        dummy_indicator = (reactant_X[..., -1] > 0.5).float()
+        valid_mask = node_mask.float() * (1.0 - dummy_indicator)
 
-        # Apply MLP networks (output L2-normalized)
-        mlp1_output = F.normalize(
-            self.alignment_mlp1(layer2_y), dim=-1, eps=1e-8)
-        mlp2_output = F.normalize(
-            self.alignment_mlp2(layer4_y), dim=-1, eps=1e-8)
+        bs, max_nodes = layer_X.shape[:2]
+        padded_targets = None
+        alignment_checks = []
 
-        # Compute cosine similarity losses
-        mlp1_loss = 1 - \
-            F.cosine_similarity(mlp1_output, prod_emb, dim=-1).mean()
-        mlp2_loss = 1 - \
-            F.cosine_similarity(mlp2_output, react_emb, dim=-1).mean()
+        for batch_pos, idx in enumerate(batch_indices_cpu):
+            idx_int = idx.item()
+            if idx_int < 0 or idx_int >= len(target_store):
+                raise RuntimeError(f"Node embedding missing for sample idx={idx_int}.")
 
-        # Weighted combination
-        total_alignment_loss = mlp1_weight * mlp1_loss + mlp2_weight * mlp2_loss
+            target_tensor = target_store[idx_int]
+            if target_tensor is None:
+                raise RuntimeError(f"Node embedding for sample idx={idx_int} is None.")
 
-        return mlp1_loss, mlp2_loss, total_alignment_loss, w
+            num_valid_nodes = int(valid_mask[batch_pos].sum().item())
+            if target_tensor.shape[0] != num_valid_nodes:
+                raise RuntimeError(
+                    f"Node count mismatch for idx={idx_int}: "
+                    f"graph nodes (non-dummy)={num_valid_nodes}, embedding nodes={target_tensor.shape[0]}."
+                )
+
+            if target_tensor.shape[1] != 256:
+                raise RuntimeError(
+                    f"Node embedding dimension mismatch for idx={idx_int}: expected 256, got {target_tensor.shape[1]}."
+                )
+
+            mask_positions = valid_mask[batch_pos].nonzero(as_tuple=False).view(-1)
+            rdkit_order = reactant_order[batch_pos, mask_positions].to('cpu')
+
+            if rdkit_order.numel() != num_valid_nodes:
+                raise RuntimeError(
+                    f"RDKit mapping size mismatch for idx={idx_int}: "
+                    f"expected {num_valid_nodes}, got {rdkit_order.numel()}."
+                )
+            if (rdkit_order < 0).any():
+                raise RuntimeError(
+                    f"Invalid RDKit index detected for idx={idx_int}; found negative indices in reactant_order."
+                )
+            if rdkit_order.max().item() >= target_tensor.shape[0]:
+                raise RuntimeError(
+                    f"RDKit index out of bounds for idx={idx_int}: max index {rdkit_order.max().item()}, "
+                    f"embedding length {target_tensor.shape[0]}."
+                )
+
+            if padded_targets is None:
+                target_dim = target_tensor.shape[1]
+                padded_targets = layer_X.new_zeros((bs, max_nodes, target_dim))
+
+            reordered_target = target_tensor[rdkit_order].to(device)
+            padded_targets[batch_pos, mask_positions[:num_valid_nodes], :] = reordered_target
+
+            if not self._reported_alignment_check:
+                sorted_order = torch.sort(rdkit_order)[0]
+                expected = torch.arange(num_valid_nodes, dtype=torch.long)
+                alignment_checks.append(bool(torch.equal(sorted_order, expected)))
+
+        if padded_targets is None:
+            raise RuntimeError("Node alignment requested with empty batch.")
+
+        if (not self._reported_alignment_check) and alignment_checks:
+            if all(alignment_checks):
+                print("Node alignment check: good")
+            else:
+                print("Node alignment check: bad")
+            self._reported_alignment_check = True
+
+        pred = self.node_alignment_mlp(layer_X)
+        pred_norm = F.normalize(pred, dim=-1, eps=1e-8)
+        target_norm = F.normalize(padded_targets, dim=-1, eps=1e-8)
+
+        cos = (pred_norm * target_norm).sum(dim=-1)
+        mask = valid_mask
+
+        aligned = (1 - cos) * mask
+        denom = mask.sum()
+        if denom.item() == 0:
+            raise RuntimeError("Node mask has zero valid entries; cannot compute node alignment loss.")
+        loss = aligned.sum() / (denom + 1e-8)
+        cos_mean = (cos * mask).sum() / (denom + 1e-8)
+
+        return loss, cos_mean
 
     def configure_optimizers(self):
-        # Include MLP parameters in optimization
-        params = list(self.model.parameters(
-        )) + list(self.alignment_mlp1.parameters()) + list(self.alignment_mlp2.parameters())
+        params = list(self.model.parameters()) + list(self.node_alignment_mlp.parameters())
         return torch.optim.AdamW(
             params=params,
             lr=self.lr,
@@ -288,34 +362,32 @@ class MarkovBridge(pl.LightningModule):
 
         main_loss = main_loss_dict['loss']
 
-        # Compute alignment loss if intermediate outputs are available
-        if intermediate_outputs and 'layer_2_y' in intermediate_outputs and 'layer_4_y' in intermediate_outputs:
-            # Get batch indices for embedding lookup
+        # Compute node alignment loss if intermediate outputs are available
+        layer_key = f'layer_{self.node_alignment_layer}_X'
+        if intermediate_outputs and layer_key in intermediate_outputs:
             batch_indices = data.idx
-
-            # Get current diffusion step for weight scheduling
-            current_step = noisy_data['t_int'].squeeze(
-            ).max().item()  # Use max step in batch
-
-            # Compute alignment loss
-            mlp1_loss, mlp2_loss, total_alignment_loss, w = self.compute_alignment_loss(
-                layer2_y=intermediate_outputs['layer_2_y'],
-                layer4_y=intermediate_outputs['layer_4_y'],
+            if not hasattr(data, 'reactant_order'):
+                raise RuntimeError("Batch is missing 'reactant_order'. Please regenerate the processed dataset.")
+            reactant_order_dense, _ = to_dense_batch(
+                data.reactant_order.view(-1, 1),
+                data.batch,
+                fill_value=-1,
+            )
+            reactant_order_dense = reactant_order_dense.squeeze(-1)
+            node_alignment_loss, cos_mean = self.compute_reactant_alignment_loss(
+                layer_X=intermediate_outputs[layer_key],
                 batch_indices=batch_indices,
-                current_step=current_step
+                node_mask=node_mask,
+                reactant_X=reactants.X,
+                reactant_order=reactant_order_dense,
             )
 
-            # Add alignment loss with 0.5 weight relative to X loss weight
-            alignment_weight = 0.5
-            total_loss = main_loss + alignment_weight * total_alignment_loss
+            total_loss = main_loss + self.node_alignment_weight * node_alignment_loss
 
-            # Log alignment losses
             if i % self.log_every_steps == 0:
-                self.log('alignment/mlp1_loss', mlp1_loss.detach())
-                self.log('alignment/mlp2_loss', mlp2_loss.detach())
-                self.log('alignment/total_loss', total_alignment_loss.detach())
-                self.log('alignment/weight_w', w)
-                self.log('alignment/total_combined_loss', total_loss.detach())
+                self.log('node_alignment/loss', node_alignment_loss.detach())
+                self.log('node_alignment/cos_mean', cos_mean.detach())
+                self.log('node_alignment/total_combined_loss', total_loss.detach())
 
             return {'loss': total_loss}
         else:
@@ -428,31 +500,30 @@ class MarkovBridge(pl.LightningModule):
         self.sampling_metrics.reset()
 
     def validation_step(self, data, i):
-        # 获取中间层输出用于对齐损失统计
         reactants, product, pred, node_mask, noisy_data, context, intermediate_outputs = self.process_and_forward(
             data, return_intermediate_outputs=True)
 
-        # 记录验证阶段的对齐损失（不影响验证主损失与监控）
-        try:
-            if intermediate_outputs and 'layer_2_y' in intermediate_outputs and 'layer_4_y' in intermediate_outputs:
-                batch_indices = data.idx
-                current_step = noisy_data['t_int'].squeeze().max().item()
-                mlp1_loss, mlp2_loss, total_alignment_loss, w = self.compute_alignment_loss(
-                    layer2_y=intermediate_outputs['layer_2_y'],
-                    layer4_y=intermediate_outputs['layer_4_y'],
-                    batch_indices=batch_indices,
-                    current_step=current_step,
-                )
-
-                if i % self.log_every_steps == 0:
-                    self.log('val_alignment/mlp1_loss', mlp1_loss.detach())
-                    self.log('val_alignment/mlp2_loss', mlp2_loss.detach())
-                    self.log('val_alignment/total_loss',
-                             total_alignment_loss.detach())
-                    self.log('val_alignment/weight_w', w)
-        except Exception as e:
-            # 避免由于embedding索引或尺寸问题导致验证失败，仅打印告警
-            print(f"Warning: could not compute validation alignment loss: {e}")
+        layer_key = f'layer_{self.node_alignment_layer}_X'
+        if intermediate_outputs and layer_key in intermediate_outputs:
+            batch_indices = data.idx
+            if not hasattr(data, 'reactant_order'):
+                raise RuntimeError("Batch is missing 'reactant_order'. Please regenerate the processed dataset.")
+            reactant_order_dense, _ = to_dense_batch(
+                data.reactant_order.view(-1, 1),
+                data.batch,
+                fill_value=-1,
+            )
+            reactant_order_dense = reactant_order_dense.squeeze(-1)
+            node_alignment_loss, cos_mean = self.compute_reactant_alignment_loss(
+                layer_X=intermediate_outputs[layer_key],
+                batch_indices=batch_indices,
+                node_mask=node_mask,
+                reactant_X=reactants.X,
+                reactant_order=reactant_order_dense,
+            )
+            if i % self.log_every_steps == 0:
+                self.log('val_node_alignment/loss', node_alignment_loss.detach())
+                self.log('val_node_alignment/cos_mean', cos_mean.detach())
 
         if self.loss_type == 'vlb':
             return self.compute_validation_VLB(
@@ -466,17 +537,17 @@ class MarkovBridge(pl.LightningModule):
             return self.compute_validation_CE_loss(reactants=reactants, pred=pred, i=i)
 
     def on_validation_epoch_end(self):
-        # 由于 Trainer 的 check_val_every_n_epoch 已经设置为10，
-        # 这个方法本身就是每10个epoch才会被调用一次。
-        # 因此，我们不再需要内部计数器，直接执行采样即可。
+        # 鐢变簬 Trainer 鐨?check_val_every_n_epoch 宸茬粡璁剧疆涓?0锛?
+        # 杩欎釜鏂规硶鏈韩灏辨槸姣?0涓猠poch鎵嶄細琚皟鐢ㄤ竴娆°€?
+        # 鍥犳锛屾垜浠笉鍐嶉渶瑕佸唴閮ㄨ鏁板櫒锛岀洿鎺ユ墽琛岄噰鏍峰嵆鍙€?
 
         print(
             f"Validation end at Epoch {self.current_epoch}: Performing sampling and metric calculation...")
 
-        # 直接调用 sample()
+        # 鐩存帴璋冪敤 sample()
         self.sample()
 
-        # 保存 last.ckpt 检查点
+        # 淇濆瓨 last.ckpt 妫€鏌ョ偣
         self.trainer.save_checkpoint(
             os.path.join(self.checkpoints_dir, 'last.ckpt'))
 
@@ -535,7 +606,7 @@ class MarkovBridge(pl.LightningModule):
             batch_groups = []
             batch_scores = []
             for sample_idx in range(self.samples_per_input):
-                molecule_list, true_molecule_list, products_list, scores, _, _ = self.sample_batch(
+                molecule_list, true_molecule_list, products_list, scores, _, _, _ = self.sample_batch(
                     data=data,
                     batch_id=ident,
                     batch_size=to_generate,
@@ -573,19 +644,19 @@ class MarkovBridge(pl.LightningModule):
             atom_decoder=self.dataset_info.atom_decoder,
             grouped_scores=grouped_scores,
         )
-        # ==================== 开始修改 ====================
-        # 重命名指标的键，以匹配 train.py 中 ModelCheckpoint 的要求
-        # 注意: 'Top-1 accuracy' 是一个常见的名称，如果你的代码实际返回的键不同，请相应修改。
-        # 你可以通过在此处添加 print(to_log.keys()) 来查看确切的键名。
+        # ==================== 寮€濮嬩慨鏀?====================
+        # 閲嶅懡鍚嶆寚鏍囩殑閿紝浠ュ尮閰?train.py 涓?ModelCheckpoint 鐨勮姹?
+        # 娉ㄦ剰: 'Top-1 accuracy' 鏄竴涓父瑙佺殑鍚嶇О锛屽鏋滀綘鐨勪唬鐮佸疄闄呰繑鍥炵殑閿笉鍚岋紝璇风浉搴斾慨鏀广€?
+        # 浣犲彲浠ラ€氳繃鍦ㄦ澶勬坊鍔?print(to_log.keys()) 鏉ユ煡鐪嬬‘鍒囩殑閿悕銆?
 
         print("Metrics from compute_retrosynthesis_metrics:",
-              to_log.keys())  # 添加这行来调试
+              to_log.keys())  # 娣诲姞杩欒鏉ヨ皟璇?
 
         if 'Top-1 accuracy' in to_log:
             to_log['top_1_accuracy'] = to_log.pop('Top-1 accuracy')
         if 'Top-5 accuracy' in to_log:
             to_log['top_5_accuracy'] = to_log.pop('Top-5 accuracy')
-        # ==================== 结束修改 ====================
+        # ==================== 缁撴潫淇敼 ====================
         for metric_name, metric in to_log.items():
             self.log(metric_name, metric)
 
@@ -669,17 +740,30 @@ class MarkovBridge(pl.LightningModule):
             sample_idx,
             save_true_reactants=True,
             use_one_hot=False,
+            return_node_repr: bool = False,
     ):
         """Run sampling for a batch and return intermediate trajectories."""
 
-        chain_X, chain_E, true_molecule_list, products_list, molecule_list, _, nll, ell, trajectories = self.sample_chain(
-            data=data,
-            batch_size=batch_size,
-            keep_chain=keep_chain,
-            number_chain_steps_to_save=number_chain_steps_to_save,
-            save_true_reactants=save_true_reactants,
-            use_one_hot=use_one_hot,
-        )
+        if return_node_repr:
+            chain_X, chain_E, true_molecule_list, products_list, molecule_list, _, nll, ell, trajectories, node_reprs = self.sample_chain(
+                data=data,
+                batch_size=batch_size,
+                keep_chain=keep_chain,
+                number_chain_steps_to_save=number_chain_steps_to_save,
+                save_true_reactants=save_true_reactants,
+                use_one_hot=use_one_hot,
+                return_node_repr=return_node_repr,
+            )
+        else:
+            chain_X, chain_E, true_molecule_list, products_list, molecule_list, _, nll, ell, trajectories = self.sample_chain(
+                data=data,
+                batch_size=batch_size,
+                keep_chain=keep_chain,
+                number_chain_steps_to_save=number_chain_steps_to_save,
+                save_true_reactants=save_true_reactants,
+                use_one_hot=use_one_hot,
+                return_node_repr=return_node_repr,
+            )
 
         if self.visualization_tools is not None:
             self.visualize(
@@ -693,7 +777,27 @@ class MarkovBridge(pl.LightningModule):
                 save_final=save_final
             )
 
-        return molecule_list, true_molecule_list, products_list, [0] * len(molecule_list), nll, ell, trajectories
+        if return_node_repr:
+            return (
+                molecule_list,
+                true_molecule_list,
+                products_list,
+                [0] * len(molecule_list),
+                nll,
+                ell,
+                trajectories,
+                node_reprs,
+            )
+
+        return (
+            molecule_list,
+            true_molecule_list,
+            products_list,
+            [0] * len(molecule_list),
+            nll,
+            ell,
+            trajectories,
+        )
 
     def sample_chain_no_true_no_save(self, data, batch_size, use_one_hot=False):
         # Context product
@@ -709,7 +813,7 @@ class MarkovBridge(pl.LightningModule):
         modifiable_nodes = (product.X[..., -1] == 1).unsqueeze(-1)
         assert torch.all(fixed_nodes | modifiable_nodes)
 
-        # z_T – starting state (product)
+        # z_T 鈥?starting state (product)
         X, E, y = product.X, product.E, torch.empty(
             (node_mask.shape[0], 0), device=self.device)
 
@@ -752,7 +856,7 @@ class MarkovBridge(pl.LightningModule):
         return molecule_list
 
     def sample_chain(
-            self, data, batch_size, keep_chain, number_chain_steps_to_save, save_true_reactants, use_one_hot=False
+            self, data, batch_size, keep_chain, number_chain_steps_to_save, save_true_reactants, use_one_hot=False, return_node_repr: bool = False
     ):
         """Sample a batch while tracking intermediate transformer representations."""
         product, node_mask = utils.to_dense(
@@ -784,6 +888,8 @@ class MarkovBridge(pl.LightningModule):
         trajectories = torch.zeros(
             (batch_size, self.T, 2, hidden_dim_y), device=self.device)
 
+        node_repr_final = None
+
         for s_int in tqdm(reversed(range(0, self.T)), total=self.T, leave=False, desc='Sampling step'):
             t_int = s_int + 1
             s_array = s_int * torch.ones((batch_size, 1)).type_as(y)
@@ -803,6 +909,12 @@ class MarkovBridge(pl.LightningModule):
                 'layer_2_y', torch.zeros_like(trajectories[:, 0, 0, :]))
             trajectories[:, time_idx, 1, :] = intermediate_outputs.get(
                 'layer_4_y', torch.zeros_like(trajectories[:, 0, 1, :]))
+
+            if return_node_repr:
+                layer_key = f'layer_{self.node_alignment_layer}_X'
+                if layer_key in intermediate_outputs:
+                    # Mask padding/dummy nodes before saving; keep shape (bs, n, dx)
+                    node_repr_final = intermediate_outputs[layer_key] * node_mask.unsqueeze(-1)
 
             sampled_s, discrete_sampled_s, node_log_likelihood, edge_log_likelihood = self.sample_p_zs_given_zt(
                 s=s_norm,
@@ -862,11 +974,23 @@ class MarkovBridge(pl.LightningModule):
         molecule_list = utils.create_pred_reactant_molecules(
             X, E, data.batch, batch_size)
 
+        if return_node_repr:
+            if node_repr_final is None:
+                node_repr_final = torch.zeros((batch_size, X.shape[1], self.hparams.hidden_dims['dx']), device=self.device)
+            node_repr_final = node_repr_final.detach().cpu()
+            return (
+                chain_X, chain_E, true_molecule_list, products_list, molecule_list, pred,
+                nll.detach().cpu().numpy().tolist(),
+                ell.detach().cpu().numpy().tolist(),
+                trajectories.detach(),
+                node_repr_final,
+            )
+
         return (
             chain_X, chain_E, true_molecule_list, products_list, molecule_list, pred,
             nll.detach().cpu().numpy().tolist(),
             ell.detach().cpu().numpy().tolist(),
-            trajectories.detach()
+            trajectories.detach(),
         )
 
     def visualize(

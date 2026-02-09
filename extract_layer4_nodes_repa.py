@@ -1,0 +1,329 @@
+#!/usr/bin/env python
+"""
+在验证集上抽取 REPA 版 RetroBridge 指定层（默认第 4 层）的节点表征（t=0/350/500），用于后续 t-SNE。
+
+改动：
+- 支持 --layer 选择 Transformer 第几层（2/3/4）。
+- 标签改为原子类型下标，默认仅保留 C/N/O 三种原子；输出中的 "class" 字段即为原子类型下标。
+"""
+import argparse
+import os
+import random
+from typing import Dict, List
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn.functional as F
+import yaml
+from torch.utils.data import Subset
+from torch_geometric.loader import DataLoader as GeoDataLoader
+from tqdm import tqdm
+
+from src.features.extra_features import ExtraFeatures
+from src.features.extra_features_molecular import ExtraMolecularFeatures
+from src.frameworks import diffusion_utils
+from src.frameworks.markov_bridge import MarkovBridge
+from src.frameworks.noise_schedule import PredefinedNoiseScheduleDiscrete, InterpolationTransition
+from src.data.retrobridge_dataset import RetroBridgeDataModule, RetroBridgeDatasetInfos
+from src.data import utils
+from src.utils import set_deterministic
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="提取 REPA 节点表征（t=0/350/500）")
+    parser.add_argument("--config", type=str, default="configs/retrobridge.yaml", help="配置文件路径")
+    parser.add_argument("--checkpoint", type=str, required=True, help="REPA checkpoint 路径")
+    parser.add_argument("--data_root", type=str, default="data/uspto50k", help="数据根目录")
+    parser.add_argument("--n_per_class", type=int, default=100, help="每个 reaction class 采样多少条验证样本")
+    parser.add_argument("--batch_size", type=int, default=32, help="DataLoader batch size")
+    parser.add_argument("--num_workers", type=int, default=0, help="DataLoader workers")
+    parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--output", type=str, default="embeddings/tsne_nodes/repa_layer4_t0_t350_t500.pt",
+                        help="特征保存路径")
+    parser.add_argument("--layer", type=int, default=4, choices=[2, 3, 4], help="提取第几层的节点表征")
+    parser.add_argument("--seed", type=int, default=42)
+    return parser.parse_args()
+
+
+def load_config(path: str) -> Dict:
+    with open(path, "r") as f:
+        return yaml.safe_load(f)
+
+
+def build_model(config: Dict, dataset_infos, datamodule, extra_features, domain_features, device: str):
+    transition = InterpolationTransition(
+        x_classes=dataset_infos.output_dims["X"],
+        e_classes=dataset_infos.output_dims["E"],
+        y_classes=dataset_infos.output_dims["y"],
+    )
+    noise_schedule = PredefinedNoiseScheduleDiscrete(
+        noise_schedule=config["diffusion_noise_schedule"],
+        timesteps=config["diffusion_steps"],
+    )
+
+    model = MarkovBridge(
+        experiment_name=f"{config['experiment_name']}_extract",
+        chains_dir=config["logs"],
+        graphs_dir=config["logs"],
+        checkpoints_dir=config["checkpoints"],
+        diffusion_steps=config["diffusion_steps"],
+        diffusion_noise_schedule=config["diffusion_noise_schedule"],
+        transition=transition,
+        lr=config["lr"],
+        weight_decay=config["weight_decay"],
+        n_layers=config["n_layers"],
+        hidden_mlp_dims=config["hidden_mlp_dims"],
+        hidden_dims=config["hidden_dims"],
+        lambda_train=config["lambda_train"],
+        dataset_infos=dataset_infos,
+        train_metrics=None,
+        sampling_metrics=None,
+        visualization_tools=None,
+        extra_features=extra_features,
+        domain_features=domain_features,
+        use_context=config["use_context"],
+        log_every_steps=config["log_every_steps"],
+        sample_every_val=config["sample_every_val"],
+        samples_to_generate=config["samples_to_generate"],
+        samples_to_save=config["samples_to_save"],
+        samples_per_input=config["samples_per_input"],
+        chains_to_save=config["chains_to_save"],
+        number_chain_steps_to_save=config["number_chain_steps_to_save"],
+        fix_product_nodes=config.get("fix_product_nodes", False),
+        node_alignment_layer=config.get("node_alignment_layer", 4),
+        loss_type=config.get("loss_type", "cross_entropy"),
+    )
+    model.noise_schedule = noise_schedule
+    model.transition_model = transition
+    model = model.to(device)
+    return model
+
+
+@torch.no_grad()
+def sample_fixed_t(model: MarkovBridge, product, reactants, node_mask, t_int: int):
+    device = product.X.device
+    t_int_tensor = torch.full((product.X.size(0), 1), float(t_int), device=device)
+    t_float = t_int_tensor / model.T
+
+    beta_t = model.noise_schedule(t_normalized=t_float)
+    alpha_t_bar = model.noise_schedule.get_alpha_bar(t_normalized=t_float)
+
+    Qtb = model.transition_model.get_Qt_bar(
+        alpha_bar_t=alpha_t_bar,
+        X_T=reactants.X,
+        E_T=reactants.E,
+        y_T=reactants.y,
+        node_mask=node_mask,
+        device=device,
+    )
+    probX = (product.X.unsqueeze(-2) @ Qtb.X).squeeze(-2)
+    probE = (product.E.unsqueeze(-2) @ Qtb.E).squeeze(-2)
+    sampled_t = diffusion_utils.sample_discrete_features(probX=probX, probE=probE, node_mask=node_mask)
+
+    X_t = F.one_hot(sampled_t.X, num_classes=model.Xdim_output)
+    E_t = F.one_hot(sampled_t.E, num_classes=model.Edim_output)
+
+    return {
+        "X_t": X_t,
+        "E_t": E_t,
+        "y_t": reactants.y,
+        "t": t_float,
+        "node_mask": node_mask,
+    }
+
+
+def collect_nodes(layer_x: torch.Tensor, node_mask: torch.Tensor, dummy_mask: torch.Tensor,
+                  atom_types: torch.Tensor, target_atom_idx: torch.Tensor,
+                  sample_ids: torch.Tensor, bucket: Dict[str, List[torch.Tensor]]):
+    """
+    展开 batch 内的有效节点；标签使用原子类型下标，仅保留 target_atom_idx 中的原子。
+    """
+    layer_cpu = layer_x.detach().cpu()
+    mask_cpu = node_mask.detach().cpu().bool()
+    dummy_cpu = dummy_mask.detach().cpu().bool()
+    atom_cpu = atom_types.detach().cpu().long()
+    sample_cpu = sample_ids.detach().cpu().long()
+
+    for i in range(layer_cpu.shape[0]):
+        type_mask = None
+        for t_idx in target_atom_idx:
+            cur = (atom_cpu[i] == int(t_idx))
+            type_mask = cur if type_mask is None else (type_mask | cur)
+        if type_mask is None:
+            continue
+        valid = mask_cpu[i] & (~dummy_cpu[i]) & type_mask
+        if not valid.any():
+            continue
+        feats = layer_cpu[i][valid]
+        atom_labels = atom_cpu[i][valid]
+        node_indices = torch.nonzero(valid, as_tuple=False).view(-1)
+
+        bucket["features"].append(feats)
+        bucket["class"].append(atom_labels)  # class 字段存原子类型下标
+        bucket["sample_idx"].append(torch.full((feats.shape[0],), int(sample_cpu[i]), dtype=torch.long))
+        bucket["node_idx"].append(node_indices.long())
+
+
+def forward_and_collect(model: MarkovBridge, noisy_data: Dict, context, node_mask: torch.Tensor,
+                        atom_types: torch.Tensor, target_atom_idx: torch.Tensor,
+                        sample_ids: torch.Tensor, bucket: Dict[str, List[torch.Tensor]],
+                        layer_idx: int):
+    extra_data = model.compute_extra_data(noisy_data, context=context, condition_on_t=True)
+    _, intermediates = model.forward(noisy_data, extra_data, node_mask, return_intermediate_outputs=True)
+    layer_key = f"layer_{layer_idx}_X"
+    if layer_key not in intermediates:
+        raise RuntimeError(f"中间层 {layer_key} 未找到，无法导出节点特征。")
+    layer_x = intermediates[layer_key]
+    dummy_mask = noisy_data["X_t"][..., -1] > 0.5
+    collect_nodes(layer_x, node_mask, dummy_mask, atom_types, target_atom_idx, sample_ids, bucket)
+
+
+def main():
+    args = parse_args()
+    set_deterministic(args.seed)
+    os.makedirs(os.path.dirname(args.output), exist_ok=True)
+
+    config = load_config(args.config)
+    device = torch.device(args.device)
+
+    print("准备数据集/数据模块...")
+    datamodule = RetroBridgeDataModule(
+        data_root=args.data_root,
+        batch_size=args.batch_size,
+        num_workers=args.num_workers,
+        shuffle=False,
+        extra_nodes=config.get("extra_nodes", True),
+        evaluation=True,
+        swap=config.get("swap", False),
+    )
+    dataset_infos = RetroBridgeDatasetInfos(datamodule)
+    extra_features = ExtraFeatures(config["extra_features"], dataset_infos)
+    domain_features = ExtraMolecularFeatures(dataset_infos=dataset_infos)
+    dataset_infos.compute_input_output_dims(
+        datamodule=datamodule,
+        extra_features=extra_features,
+        domain_features=domain_features,
+        use_context=config["use_context"],
+    )
+
+    print("创建并加载模型...")
+    model = build_model(config, dataset_infos, datamodule, extra_features, domain_features, device)
+    ckpt = torch.load(args.checkpoint, map_location=device)
+    state_dict = ckpt["state_dict"]
+    filtered = {k: v for k, v in state_dict.items() if not k.startswith("sampling_metrics.")}
+    removed_keys = sorted(set(state_dict.keys()) - set(filtered.keys()))
+    if removed_keys:
+        print(f"忽略无关权重 {len(removed_keys)} 个（如 sampling_metrics.*），确保前向兼容。")
+    model.load_state_dict(filtered, strict=False)
+    model.eval()
+
+    # 准备验证集索引：每类随机选 n_per_class
+    val_csv = pd.read_csv(os.path.join(args.data_root, "raw", "uspto50k_val.csv"))
+    class_col = val_csv["class"].values
+    selected_indices: List[int] = []
+    rng = random.Random(args.seed)
+    for cls in sorted(np.unique(class_col)):
+        cls_indices = [int(i) for i, c in enumerate(class_col) if c == cls]
+        rng.shuffle(cls_indices)
+        cls_pick = cls_indices[: args.n_per_class]
+        selected_indices.extend(cls_pick)
+    selected_indices = sorted(selected_indices)
+    print(f"每类 {args.n_per_class} 条，共选 {len(selected_indices)} 条验证样本。")
+
+    val_dataset = datamodule.dataloaders["val"].dataset
+    dataset_ids = val_dataset.data.idx.view(-1).cpu().numpy()
+    id2pos = {int(v): i for i, v in enumerate(dataset_ids)}
+    matched_positions: List[int] = []
+    missing_ids: List[int] = []
+    for cid in selected_indices:
+        pos = id2pos.get(int(cid))
+        if pos is None:
+            missing_ids.append(int(cid))
+        else:
+            matched_positions.append(pos)
+    if missing_ids:
+        print(f"警告: {len(missing_ids)} 个选中样本在处理后数据集中缺失，将被跳过。例如缺失首个 id={missing_ids[0]}.")
+    if not matched_positions:
+        raise RuntimeError("选中的验证样本在处理后数据集中全部缺失，无法继续。")
+    subset = Subset(val_dataset, matched_positions)
+    loader = GeoDataLoader(
+        subset,
+        batch_size=args.batch_size,
+        num_workers=args.num_workers,
+        shuffle=False,
+    )
+
+    # 原子类型映射：使用 dataset_infos.atom_encoder
+    target_atom_idx = torch.tensor(
+        [dataset_infos.atom_encoder['N'], dataset_infos.atom_encoder['C'], dataset_infos.atom_encoder['O']],
+        device=device,
+    )
+
+    buckets = {
+        "t0": {"features": [], "class": [], "sample_idx": [], "node_idx": []},
+        "t350": {"features": [], "class": [], "sample_idx": [], "node_idx": []},
+        "t500": {"features": [], "class": [], "sample_idx": [], "node_idx": []},
+    }
+    layer_idx = args.layer
+
+    print("开始抽取节点表征（t=0/350/500）...")
+    for batch in tqdm(loader, desc="Val batches"):
+        batch = batch.to(device)
+
+        sample_ids = batch.idx
+
+        reactants, r_mask = utils.to_dense(batch.x, batch.edge_index, batch.edge_attr, batch.batch)
+        product, p_mask = utils.to_dense(batch.p_x, batch.p_edge_index, batch.p_edge_attr, batch.batch)
+        reactants = reactants.mask(r_mask)
+        product = product.mask(p_mask)
+        node_mask = p_mask
+        atom_types = torch.argmax(reactants.X, dim=-1)  # (bs, n)
+
+        noisy_t0 = {
+            "X_t": reactants.X,
+            "E_t": reactants.E,
+            "y_t": reactants.y,
+            "t": torch.zeros((reactants.X.size(0), 1), device=device),
+            "node_mask": node_mask,
+        }
+        forward_and_collect(model, noisy_t0, context=product, node_mask=node_mask,
+                            atom_types=atom_types, target_atom_idx=target_atom_idx,
+                            sample_ids=sample_ids, bucket=buckets["t0"],
+                            layer_idx=layer_idx)
+
+        noisy_t500 = {
+            "X_t": product.X,
+            "E_t": product.E,
+            "y_t": product.y,
+            "t": torch.ones((product.X.size(0), 1), device=device),
+            "node_mask": node_mask,
+        }
+        forward_and_collect(model, noisy_t500, context=product, node_mask=node_mask,
+                            atom_types=atom_types, target_atom_idx=target_atom_idx,
+                            sample_ids=sample_ids, bucket=buckets["t500"],
+                            layer_idx=layer_idx)
+
+        noisy_t350 = sample_fixed_t(model, product, reactants, node_mask, t_int=350)
+        forward_and_collect(model, noisy_t350, context=product, node_mask=node_mask,
+                            atom_types=atom_types, target_atom_idx=target_atom_idx,
+                            sample_ids=sample_ids, bucket=buckets["t350"],
+                            layer_idx=layer_idx)
+
+    print("拼接并保存...")
+    output = {}
+    for key, val in buckets.items():
+        output[key] = {
+            "features": torch.cat(val["features"], dim=0) if val["features"] else torch.empty(0, model.hparams.hidden_dims["dx"]),
+            "class": torch.cat(val["class"], dim=0) if val["class"] else torch.empty(0, dtype=torch.long),
+            "sample_idx": torch.cat(val["sample_idx"], dim=0) if val["sample_idx"] else torch.empty(0, dtype=torch.long),
+            "node_idx": torch.cat(val["node_idx"], dim=0) if val["node_idx"] else torch.empty(0, dtype=torch.long),
+        }
+        print(f"{key}: {output[key]['features'].shape[0]} nodes")
+
+    torch.save(output, args.output)
+    print(f"已保存到 {args.output}")
+
+
+if __name__ == "__main__":
+    main()

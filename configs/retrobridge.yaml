@@ -1,5 +1,5 @@
 # General
-experiment_name: pca
+experiment_name: node-reaction-4
 checkpoints: checkpoints
 logs: logs
 data: data
@@ -20,7 +20,7 @@ enable_progress_bar: True
 # Data
 dataset: uspto50k
 batch_size: 128
-num_workers: 8
+num_workers: 1
 shuffle: True
 extra_nodes: True
 swap: False
@@ -47,6 +47,7 @@ hidden_dims:
     "dim_ffE": 128,
     "dim_ffy": 128,
   }
+node_alignment_layer: 4
 
 # Training
 n_epochs: 1000
@@ -56,4 +57,4 @@ weight_decay: 0.000000000001
 loss_type: cross_entropy
 
 # Checkpoint
-resume:
+resume: node-reaction-3_24_10_03_09_37
