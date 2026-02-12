@@ -1,128 +1,127 @@
-# RetroBridge: Modeling Retrosynthesis with Markov Bridges
+# Representation-Guided Discrete Molecular Graph Retrosynthesis (GRG)
 
-<a href="https://openreview.net/forum?id=770DetV8He"><img src="https://img.shields.io/badge/ICLR-2024-brown.svg" height=22.5></a>
+Official implementation of **GRG** (Representation-Guided Discrete Molecular Graph Retrosynthesis).
+GRG performs single-step retrosynthesis by modeling reactant graphs conditioned on product graphs, while using **representation guidance** from a pretrained teacher encoder (e.g., **Uni-RXN**).
 
-Official implementation of RetroBridge, a [**Markov bridge model for retrosynthesis planning**](https://arxiv.org/abs/2308.16212) by Ilia Igashov*, Arne Schneuing*, Marwin Segler, Michael Bronstein and Bruno Correia.
+## Quickstart (USPTO-50k)
 
->We model single-step retrosynthesis planning as a distribution learning problem in a discrete state space. First, we introduce the Markov Bridge Model, a generative framework aimed to approximate the dependency between two intractable discrete distributions accessible via a finite sample of coupled data points. Our framework is based on the concept of a Markov bridge, a Markov process pinned at its endpoints. Unlike diffusion-based methods, our Markov Bridge Model does not need a tractable noise distribution as a sampling proxy and directly operates on the input product molecules as samples from the intractable prior distribution. We then address the retrosynthesis planning problem with our novel framework and introduce RetroBridge, a template-free retrosynthesis modeling approach that achieves state-of-the-art results on standard evaluation benchmarks.
+```bash
+# 1) Create environment
+conda create -n grg python=3.9 rdkit=2023.09.5 -c conda-forge -y
+conda activate grg
+pip install -r requirements.txt
 
-<img src="resources/overview.png">
+# 2) Download USPTO-50k split CSVs
+python scripts/download_uspto50k.py
 
-## Environment Setup
+# 3) Generate Uni-RXN reactant node embeddings (required)
+#    - clone Uni-RXN under third_party/Uni-RXN (see third_party/README.md)
+#    - download the Uni-RXN pretrained checkpoint
+python scripts/unirxn_encode_uspto50k_react_nodes.py \
+  --unirxn_dir third_party/Uni-RXN \
+  --checkpoint <path/to/unirxn.ckpt> \
+  --splits train,val
 
-|Software|Version|
-|-----|-----|
-|Python|3.9|
-|CUDA|11.6|
+# 4) Train GRG
+python train.py --config configs/grg.yaml --model GRG
+```
 
-```shell
-conda create --name retrobridge python=3.9 rdkit=2023.09.5 -c conda-forge -y
-conda activate retrobridge
+## Installation
+
+We recommend Python 3.9. GPU is optional but strongly recommended.
+
+```bash
+conda create -n grg python=3.9 rdkit=2023.09.5 -c conda-forge -y
+conda activate grg
 pip install -r requirements.txt
 ```
 
-## Example
+## Data (USPTO-50k)
 
-To sample reactants for a given product molecule:
+GRG expects the USPTO-50k split CSVs in:
+
 ```
-mkdir -p models
-wget https://zenodo.org/record/10688201/files/retrobridge.ckpt?download=1 -O models/retrobridge.ckpt
-python predict.py --smiles "CN1C=NC2=C1C(=O)N(C(=O)N2C)C" --checkpoint models/retrobridge.ckpt
+data/uspto50k/raw/uspto50k_train.csv
+data/uspto50k/raw/uspto50k_val.csv
+data/uspto50k/raw/uspto50k_test.csv
 ```
+
+The dataset is processed automatically on first run and cached under:
+
+```
+data/uspto50k/processed_retrobridge_extra_nodes/
+```
+
+## Teacher embeddings (Uni-RXN, required)
+
+GRG uses **reactant node embeddings** from a pretrained teacher model for representation guidance / alignment.
+The raw files are expected under `embeddings/`:
+
+```
+embeddings/rxn_encoded_react_nodes_uspto50k_train.pt
+embeddings/rxn_encoded_react_nodes_uspto50k_val.pt
+```
+
+During training, GRG will automatically run PCA whitening + L2 normalisation and cache:
+
+```
+embeddings/react_nodes_256_train.pt
+embeddings/react_nodes_256_val.pt
+```
+
+We do not vendor Uni-RXN in this repository. See `third_party/README.md` for setup instructions.
 
 ## Training
 
-* RetroBridge: `python train.py --config configs/retrobridge.yaml --model RetroBridge`
-* DiGress: `python train.py --config configs/digress.yaml --model DiGress`
-* ForwardBridge: `python mit/train.py --config configs/forwardbridge.yaml`
+Recommended config: `configs/grg.yaml` (same hyperparameters as `configs/retrobridge.yaml`, but with a clearer name).
+
+```bash
+python train.py --config configs/grg.yaml --model GRG
+```
+
+Disable Weights & Biases logging (optional):
+
+```bash
+python train.py --config configs/grg.yaml --model GRG --disable_wandb
+```
 
 ## Sampling
 
-Trained models can be downloaded from [Zenodo](https://zenodo.org/record/10688201):
-```shell
-mkdir -p models
-wget https://zenodo.org/record/10688201/files/retrobridge.ckpt?download=1 -O models/retrobridge.ckpt
-wget https://zenodo.org/record/10688201/files/digress.ckpt?download=1 -O models/digress.ckpt
-wget https://zenodo.org/record/10688201/files/forwardbridge.ckpt?download=1 -O models/forwardbridge.ckpt
-```
-
-Sampling with RetroBridge model:
-```shell
-python sample.py \
-       --config configs/retrobridge.yaml \
-       --checkpoint models/retrobridge.ckpt \
-       --samples samples \
-       --model RetroBridge \
-       --mode test \
-       --n_samples 10 \
-       --n_steps 500 \
-       --sampling_seed 1
-```
-
-Sampling with DiGress:
-```shell
-python sample.py \
-       --config configs/digress.yaml \
-       --checkpoint models/digress.ckpt \
-       --samples samples \
-       --model DiGress \
-       --mode test \
-       --n_samples 10 \
-       --n_steps 500 \
-       --sampling_seed 1
-```
-
-Sampling with ForwardBridge:
-```shell
-python sample_MIT.py \
-       --config configs/forwardbridge.yaml \
-       --checkpoint models/forwardbridge.ckpt \
-       --samples samples \
-       --model RetroBridge \
-       --mode test \
-       --n_samples 10 \
-       --n_steps 500 \
-       --sampling_seed 1
-```
-
-## Evaluation
-
-### Run Molecular Transformer for round-trip evaluation
-
-Download Molecular Transformer and follow the instructions on their [GitHub page](https://github.com/pschwllr/MolecularTransformer)
-
-To make forward predictions for all generated reactants, run:
 ```bash
-python /src/metrics/round_trip.py --csv_file <path/to/retrobridge_csv> --csv_out <path/to/output_csv> --mol_trans_dir <path/to/MolecularTransformer_dir>
+python sample.py \
+  --config configs/grg.yaml \
+  --checkpoint <path/to/checkpoint.ckpt> \
+  --samples outputs/samples \
+  --model GRG \
+  --mode test \
+  --n_samples 10 \
+  --n_steps 500 \
+  --sampling_seed 1
 ```
 
-### Metrics
+Samples are saved to:
 
-To compute the metrics reported in the paper, run the following commands in python:
-```python
-import numpy as np
-import pandas as pd
+```
+outputs/samples/uspto50k_test/<checkpoint>_T=500_n=10_seed=1.csv
+```
 
-from pathlib import Path
-from src.metrics.eval_csv_helpers import canonicalize, compute_confidence, assign_groups, compute_accuracy
+## Evaluation (Top-k)
 
-csv_file = Path('<path/to/output_csv>')
-df = pd.read_csv(csv_file)
-df = assign_groups(df, samples_per_product_per_file=10)
-df.loc[(df['product'] == 'C') & (df['true'] == 'C'), 'true'] = 'Placeholder'
+```bash
+python evaluate_topk.py outputs/samples/uspto50k_test/<your_samples>.csv --score_column frequency
+```
 
-df_processed = compute_confidence(df)
+## Optional: round-trip / forward validation (MolecularTransformer)
 
-for key in ['product', 'pred_product']:
-    df_processed[key] = df_processed[key].apply(canonicalize)
+Some evaluation utilities can optionally use MolecularTransformer.
+We do not vendor it; clone it under `third_party/MolecularTransformer/` (see `third_party/README.md`).
 
-compute_accuracy(df_processed, top=[1, 3, 5, 10], scoring=lambda df: np.log(df['confidence']))
+```bash
+python evaluate_topk_frequency_mt.py outputs/samples/uspto50k_test/<your_samples>.csv \
+  --mol_trans_dir third_party/MolecularTransformer
 ```
 
 ## License
 
-RetroBridge is released under [CC BY-NC 4.0](LICENSE.txt) license.
+CC BY-NC 4.0 (see `LICENSE.txt`).
 
-## Contact
-
-If you have any questions, please contact ilia.igashov@epfl.ch or arne.schneuing@epfl.ch.

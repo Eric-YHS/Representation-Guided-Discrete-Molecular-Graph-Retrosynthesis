@@ -84,12 +84,7 @@ def main():
     parser.add_argument(
         "--output_csv",
         type=str,
-        default=os.path.join(
-            "Uni-RXN-official-master",
-            "RARB datasets",
-            "USPTO-50k",
-            "uspto50k_test_from_samples.csv",
-        ),
+        default=os.path.join("outputs", "unirxn", "uspto50k_test_from_samples.csv"),
         help="Destination CSV path (will create parent dirs if needed).",
     )
     parser.add_argument(

@@ -184,8 +184,8 @@ def main():
     parser.add_argument(
         "--mol_trans_dir",
         type=Path,
-        default=Path("./MolecularTransformer-master"),
-        help="Directory containing MolecularTransformer source.",
+        default=Path("./third_party/MolecularTransformer"),
+        help="Directory containing MolecularTransformer source (see third_party/README.md).",
     )
     parser.add_argument(
         "--model_path",

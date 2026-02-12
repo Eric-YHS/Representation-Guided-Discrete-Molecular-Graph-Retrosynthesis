@@ -41,7 +41,7 @@ def main(args):
         model_class = DiscreteDiffusion
     elif args.model == 'OneShot':
         model_class = OneShotModel
-    elif args.model == 'RetroBridge':
+    elif args.model in ('RetroBridge', 'GRG'):
         model_class = MarkovBridge
     else:
         raise NotImplementedError(args.model)

@@ -3,16 +3,15 @@ __pycache__/
 *.py[cod]
 *$py.class
 *.so
-.Python
 *.egg-info/
 dist/
 build/
 
 # Virtual environments
+.venv/
 venv/
 env/
 ENV/
-.venv/
 
 # IDEs
 .vscode/
@@ -20,19 +19,26 @@ ENV/
 *.swp
 *.swo
 
-# Local agent/editor configs
-.claude/
-
-# Logs
+# Logs / checkpoints
 logs/
-*.log
-
-# PyTorch checkpoints
 checkpoints/
 lightning_logs/
 *.ckpt
 
-# Data files (可能很大)
+# Local outputs / artifacts
+outputs/
+models/
+embeddings/
+trajectory_data/
+trajectory_data_pca/
+rerank_results/
+sampling_results*/
+
+# Datasets (downloaded / processed)
+data/
+datasets/
+
+# Data & model artifacts
 *.csv
 *.pkl
 *.pth
@@ -43,29 +49,18 @@ lightning_logs/
 *.hdf5
 *.sqlite
 *.db
-
-# Large archives / exports
 *.tar
 *.tar.gz
 *.tgz
 *.zip
 *.7z
 *.rar
-embeddings.tar
+*.pdf
 
-# Project data/artifacts (root-level)
-/data/
-/datasets/
-/trajectory_data/
-/trajectory_data_pca/
-/rerank_results
-/NO_ALIGN.pdf
-
-# Optional third-party copies (avoid pushing datasets/weights)
-/RetroBridge_base/
-/Uni-RXN-official-master/RARB datasets/
-/Uni-RXN-official-master/dataset/
-/Uni-RXN-official-master/Uni-RXN-official-master#*/
+# Optional third-party clones (not vendored)
+third_party/Uni-RXN/
+third_party/MolecularTransformer/
+third_party/REPA/
 
 # Tool caches
 .pytest_cache/

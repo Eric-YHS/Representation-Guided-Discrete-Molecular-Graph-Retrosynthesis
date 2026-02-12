@@ -109,7 +109,7 @@ def main(args):
     # Set to None to disable visualization during validation sampling
     visualization_tools = None
 
-    if args.model == 'RetroBridge':
+    if args.model in ('RetroBridge', 'GRG'):
         model = MarkovBridge(
             experiment_name=experiment,
             chains_dir=chains_dir,
@@ -226,7 +226,7 @@ def main(args):
 
     wandb_logger = None if args.disable_wandb else loggers.WandbLogger(
         save_dir=args.logs,
-        project='RetroBridge',
+        project='GRG',
         group=args.dataset,
         name=experiment,
         id=experiment,
