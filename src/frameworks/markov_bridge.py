@@ -537,17 +537,15 @@ class MarkovBridge(pl.LightningModule):
             return self.compute_validation_CE_loss(reactants=reactants, pred=pred, i=i)
 
     def on_validation_epoch_end(self):
-        # 鐢变簬 Trainer 鐨?check_val_every_n_epoch 宸茬粡璁剧疆涓?0锛?
-        # 杩欎釜鏂规硶鏈韩灏辨槸姣?0涓猠poch鎵嶄細琚皟鐢ㄤ竴娆°€?
-        # 鍥犳锛屾垜浠笉鍐嶉渶瑕佸唴閮ㄨ鏁板櫒锛岀洿鎺ユ墽琛岄噰鏍峰嵆鍙€?
+        # Called according to Trainer.check_val_every_n_epoch; no internal counter required.
 
         print(
             f"Validation end at Epoch {self.current_epoch}: Performing sampling and metric calculation...")
 
-        # 鐩存帴璋冪敤 sample()
+        # Perform sampling + metric computation.
         self.sample()
 
-        # 淇濆瓨 last.ckpt 妫€鏌ョ偣
+        # Save a 'last.ckpt' snapshot.
         self.trainer.save_checkpoint(
             os.path.join(self.checkpoints_dir, 'last.ckpt'))
 
@@ -644,19 +642,12 @@ class MarkovBridge(pl.LightningModule):
             atom_decoder=self.dataset_info.atom_decoder,
             grouped_scores=grouped_scores,
         )
-        # ==================== 寮€濮嬩慨鏀?====================
-        # 閲嶅懡鍚嶆寚鏍囩殑閿紝浠ュ尮閰?train.py 涓?ModelCheckpoint 鐨勮姹?
-        # 娉ㄦ剰: 'Top-1 accuracy' 鏄竴涓父瑙佺殑鍚嶇О锛屽鏋滀綘鐨勪唬鐮佸疄闄呰繑鍥炵殑閿笉鍚岋紝璇风浉搴斾慨鏀广€?
-        # 浣犲彲浠ラ€氳繃鍦ㄦ澶勬坊鍔?print(to_log.keys()) 鏉ユ煡鐪嬬‘鍒囩殑閿悕銆?
 
-        print("Metrics from compute_retrosynthesis_metrics:",
-              to_log.keys())  # 娣诲姞杩欒鏉ヨ皟璇?
 
         if 'Top-1 accuracy' in to_log:
             to_log['top_1_accuracy'] = to_log.pop('Top-1 accuracy')
         if 'Top-5 accuracy' in to_log:
             to_log['top_5_accuracy'] = to_log.pop('Top-5 accuracy')
-        # ==================== 缁撴潫淇敼 ====================
         for metric_name, metric in to_log.items():
             self.log(metric_name, metric)
 
@@ -813,7 +804,6 @@ class MarkovBridge(pl.LightningModule):
         modifiable_nodes = (product.X[..., -1] == 1).unsqueeze(-1)
         assert torch.all(fixed_nodes | modifiable_nodes)
 
-        # z_T 鈥?starting state (product)
         X, E, y = product.X, product.E, torch.empty(
             (node_mask.shape[0], 0), device=self.device)
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 """
-加载 base / REPA 提取的节点表征，先做 PCA(256->50)，再做 t-SNE（2D 或 3D），可视化 base vs REPA 的对比。
+Load node features extracted from a base model and a REPA model, apply PCA (256->50),
+then run t-SNE (2D or 3D) to visualize base vs. REPA.
 """
 import argparse
 import os
@@ -15,15 +16,15 @@ from sklearn.manifold import TSNE
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="t-SNE 可视化第 4 层节点表征（base vs REPA）")
-    parser.add_argument("--base_feats", type=str, required=True, help="base 节点特征 .pt 文件路径")
-    parser.add_argument("--repa_feats", type=str, required=True, help="REPA 节点特征 .pt 文件路径")
-    parser.add_argument("--time_key", type=str, default="t350", choices=["t0", "t350", "t500"], help="选用哪个时间点")
-    parser.add_argument("--classes", type=str, default="", help="只保留指定类别，逗号分隔，例如 '1,2,3'")
-    parser.add_argument("--max_nodes_per_class", type=int, default=None, help="每类最多保留多少节点（None 则全部）")
+    parser = argparse.ArgumentParser(description="t-SNE visualisation of layer-4 node features (base vs REPA)")
+    parser.add_argument("--base_feats", type=str, required=True, help="Path to base features .pt file.")
+    parser.add_argument("--repa_feats", type=str, required=True, help="Path to REPA features .pt file.")
+    parser.add_argument("--time_key", type=str, default="t350", choices=["t0", "t350", "t500"], help="Which timestep key to use.")
+    parser.add_argument("--classes", type=str, default="", help="Comma-separated class ids to keep (e.g., '1,2,3').")
+    parser.add_argument("--max_nodes_per_class", type=int, default=None, help="Max nodes per class (default: keep all).")
     parser.add_argument("--perplexity", type=float, default=30.0)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--dim", type=int, default=3, choices=[2, 3], help="t-SNE 输出维度（2 或 3）")
+    parser.add_argument("--dim", type=int, default=3, choices=[2, 3], help="t-SNE output dimensionality (2 or 3).")
     parser.add_argument("--output", type=str, default="reports/fig_tsne_layer4_t350_base_repa.png")
     return parser.parse_args()
 
@@ -70,7 +71,7 @@ def subset_by_class(
 
 
 def run_tsne(feats: np.ndarray, seed: int, perplexity: float, dim: int) -> np.ndarray:
-    # 先 PCA 到 50 维，有助于稳定
+    # PCA to 50 dims first for stability.
     pca = PCA(n_components=min(50, feats.shape[1]))
     feats_50 = pca.fit_transform(feats)
     tsne = TSNE(
@@ -96,7 +97,7 @@ def plot_side_by_side(
     color_map = {cls: cmap(i % 10) for i, cls in enumerate(classes)}
 
     if dim == 3:
-        # 3D 可视化：使用 plot 而非 scatter，避免某些版本 mpl_toolkits 对 Matplotlib 内部 API 的依赖
+        # 3D: use plot() instead of scatter() for broader mpl_toolkits compatibility.
         from mpl_toolkits.mplot3d import Axes3D  # noqa: F401
 
         fig = plt.figure(figsize=(12, 6))
@@ -131,7 +132,7 @@ def plot_side_by_side(
         fig.legend(handles, labels, loc="upper center", ncol=min(len(classes), 10), frameon=False)
         plt.tight_layout()
     else:
-        # 2D 可视化（使用前两维）
+        # 2D (use the first two components).
         fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 6))
 
         for cls in classes:
@@ -161,7 +162,7 @@ def plot_side_by_side(
     out_dir = os.path.dirname(output) or "."
     os.makedirs(out_dir, exist_ok=True)
     plt.savefig(output, dpi=300, bbox_inches="tight")
-    print(f"保存可视化到 {output}")
+    print(f"Saved figure to {output}")
 
 
 def main():

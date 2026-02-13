@@ -17,17 +17,18 @@ import torch
 from datetime import datetime
 import re
 
-# 优化Tensor Core性能
+# Enable Tensor Core optimizations (where supported).
 torch.set_float32_matmul_precision('medium')
 
 
 def find_last_checkpoint(checkpoints_dir):
     """
-    查找最近保存的检查点。如果不存在任何可用检查点，返回 None。
-    优先顺序：
-      1. checkpoints_dir/last.ckpt
-      2. checkpoints_dir/top_5_accuracy 中按 epoch 最大排序
-      3. checkpoints_dir/top_1_accuracy 中按 epoch 最大排序
+    Find the latest available checkpoint under an experiment directory.
+
+    Priority:
+      1) checkpoints_dir/last.ckpt
+      2) checkpoints_dir/top_5_accuracy (highest epoch)
+      3) checkpoints_dir/top_1_accuracy (highest epoch)
     """
     last_ckpt_path = os.path.join(checkpoints_dir, 'last.ckpt')
     if os.path.isfile(last_ckpt_path):
@@ -51,7 +52,7 @@ def find_last_checkpoint(checkpoints_dir):
     if not candidate_paths:
         return None
 
-    # 先按 epoch 排序，其次按修改时间排序
+    # Sort by epoch first, then by modification time.
     candidate_paths.sort(key=lambda item: (
         -1 if item[0] is None else item[0], item[1]
     ), reverse=True)
@@ -204,7 +205,7 @@ def main(args):
     os.makedirs(top_1_checkpoints_dir, exist_ok=True)
     os.makedirs(top_5_checkpoints_dir, exist_ok=True)
 
-    # 只使用基于准确率的自动保存，移除基于验证损失的保存
+    # Save checkpoints based on accuracy metrics only.
     checkpoint_callbacks = [
         callbacks.ModelCheckpoint(
             dirpath=top_1_checkpoints_dir,
@@ -247,11 +248,11 @@ def main(args):
 
     if args.resume is None:
         last_checkpoint = None
-        print(f'No checkpoint was passed – training from scratch')
+        print('No checkpoint was passed - training from scratch')
     else:
         last_checkpoint = find_last_checkpoint(checkpoints_dir)
         if last_checkpoint is None:
-            print('Resume 模式下未找到任何 checkpoint，将从头开始训练。')
+            print('Resume requested, but no checkpoint was found; training from scratch.')
         else:
             print(
                 f'Training will be resumed from the latest checkpoint {last_checkpoint}')

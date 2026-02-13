@@ -693,7 +693,7 @@ def score_trajectories_node(trajectory_data, react_node_embeddings, model, devic
                 node_cos = F.cosine_similarity(pred_use, target_use, dim=-1)
 
                 score_last = float(node_cos.mean().item())
-                # We only saved the final-step node_repr, so reuse它 for tail-related stats.
+                # We only saved the final-step node_repr, so reuse it for tail-related stats.
                 tail_score = score_last
 
                 record = {

@@ -22,7 +22,7 @@ def convert_to_rows(entries: List[Dict]) -> List[Dict[str, object]]:
 
         for sample_idx, sample in enumerate(samples):
             pred = sample.get("predicted_reactant_smiles", "INVALID")
-            # 与 analyze_trajectories 中的过滤逻辑保持一致：跳过无效预测
+            # Keep filtering consistent with analyze_trajectories: skip invalid predictions.
             if pred in (None, "INVALID"):
                 continue
 

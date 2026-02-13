@@ -55,14 +55,14 @@ class ValencyFeature:
 class WeightFeature:
     def __init__(self, max_weight, atom_weights):
         self.max_weight = max_weight
-        # 保持在 CPU：多卡多进程时如果提前放到 GPU，容易被固定到 cuda:0。
+        # Keep on CPU: in multi-GPU / multi-process setups, moving early to GPU can pin to cuda:0.
         self.atom_weight_list = torch.tensor(list(atom_weights.values()), device='cpu')
 
     def __call__(self, noisy_data):
         X = torch.argmax(noisy_data['X_t'], dim=-1)     # (bs, n)
         weights = self.atom_weight_list.to(noisy_data['X_t'].device)
-        # 兼容多卡：若索引张量和被索引张量不在同一设备（常见于 cuda:0 默认设备问题），
-        # 则退化为 CPU 索引（CUDA 张量支持 CPU indices）。
+        # Multi-GPU compatibility: if index tensor and target tensor are on different devices
+        # (often due to cuda:0 default device issues), fall back to CPU indices (CUDA supports CPU indices).
         if X.device != weights.device:
             X = X.to('cpu')
         X_weights = weights[X]                          # (bs, n)

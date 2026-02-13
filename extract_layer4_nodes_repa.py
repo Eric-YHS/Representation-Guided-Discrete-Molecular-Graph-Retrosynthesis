@@ -1,10 +1,12 @@
 #!/usr/bin/env python
 """
-在验证集上抽取 REPA 版 RetroBridge 指定层（默认第 4 层）的节点表征（t=0/350/500），用于后续 t-SNE。
+Extract intermediate node representations (t=0/350/500) from a REPA model on the
+validation split, for downstream visualisation (e.g., t-SNE).
 
-改动：
-- 支持 --layer 选择 Transformer 第几层（2/3/4）。
-- 标签改为原子类型下标，默认仅保留 C/N/O 三种原子；输出中的 "class" 字段即为原子类型下标。
+Notes:
+- Use --layer to select which Transformer layer to export (2/3/4).
+- Labels are atom-type indices. By default, only C/N/O atoms are kept and the
+  output field "class" stores the atom-type index per exported node.
 """
 import argparse
 import os
@@ -31,17 +33,17 @@ from src.utils import set_deterministic
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="提取 REPA 节点表征（t=0/350/500）")
-    parser.add_argument("--config", type=str, default="configs/grg.yaml", help="配置文件路径")
-    parser.add_argument("--checkpoint", type=str, required=True, help="REPA checkpoint 路径")
-    parser.add_argument("--data_root", type=str, default="data/uspto50k", help="数据根目录")
-    parser.add_argument("--n_per_class", type=int, default=100, help="每个 reaction class 采样多少条验证样本")
+    parser = argparse.ArgumentParser(description="Export REPA node representations (t=0/350/500)")
+    parser.add_argument("--config", type=str, default="configs/grg.yaml", help="Path to the YAML config file.")
+    parser.add_argument("--checkpoint", type=str, required=True, help="Path to the REPA checkpoint.")
+    parser.add_argument("--data_root", type=str, default="data/uspto50k", help="Dataset root directory.")
+    parser.add_argument("--n_per_class", type=int, default=100, help="Number of validation samples per reaction class.")
     parser.add_argument("--batch_size", type=int, default=32, help="DataLoader batch size")
     parser.add_argument("--num_workers", type=int, default=0, help="DataLoader workers")
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--output", type=str, default="embeddings/tsne_nodes/repa_layer4_t0_t350_t500.pt",
-                        help="特征保存路径")
-    parser.add_argument("--layer", type=int, default=4, choices=[2, 3, 4], help="提取第几层的节点表征")
+                        help="Output path for the exported features.")
+    parser.add_argument("--layer", type=int, default=4, choices=[2, 3, 4], help="Which Transformer layer to export.")
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args()
 
@@ -137,7 +139,9 @@ def collect_nodes(layer_x: torch.Tensor, node_mask: torch.Tensor, dummy_mask: to
                   atom_types: torch.Tensor, target_atom_idx: torch.Tensor,
                   sample_ids: torch.Tensor, bucket: Dict[str, List[torch.Tensor]]):
     """
-    展开 batch 内的有效节点；标签使用原子类型下标，仅保留 target_atom_idx 中的原子。
+    Flatten valid nodes in a batch and store features/labels.
+
+    Labels are atom-type indices. Only atoms whose type is in target_atom_idx are kept.
     """
     layer_cpu = layer_x.detach().cpu()
     mask_cpu = node_mask.detach().cpu().bool()
@@ -160,7 +164,7 @@ def collect_nodes(layer_x: torch.Tensor, node_mask: torch.Tensor, dummy_mask: to
         node_indices = torch.nonzero(valid, as_tuple=False).view(-1)
 
         bucket["features"].append(feats)
-        bucket["class"].append(atom_labels)  # class 字段存原子类型下标
+        bucket["class"].append(atom_labels)  # atom-type indices
         bucket["sample_idx"].append(torch.full((feats.shape[0],), int(sample_cpu[i]), dtype=torch.long))
         bucket["node_idx"].append(node_indices.long())
 
@@ -173,7 +177,7 @@ def forward_and_collect(model: MarkovBridge, noisy_data: Dict, context, node_mas
     _, intermediates = model.forward(noisy_data, extra_data, node_mask, return_intermediate_outputs=True)
     layer_key = f"layer_{layer_idx}_X"
     if layer_key not in intermediates:
-        raise RuntimeError(f"中间层 {layer_key} 未找到，无法导出节点特征。")
+        raise RuntimeError(f"Intermediate key '{layer_key}' not found; cannot export node features.")
     layer_x = intermediates[layer_key]
     dummy_mask = noisy_data["X_t"][..., -1] > 0.5
     collect_nodes(layer_x, node_mask, dummy_mask, atom_types, target_atom_idx, sample_ids, bucket)
@@ -187,7 +191,7 @@ def main():
     config = load_config(args.config)
     device = torch.device(args.device)
 
-    print("准备数据集/数据模块...")
+    print("Preparing datamodule/dataset...")
     datamodule = RetroBridgeDataModule(
         data_root=args.data_root,
         batch_size=args.batch_size,
@@ -207,18 +211,18 @@ def main():
         use_context=config["use_context"],
     )
 
-    print("创建并加载模型...")
+    print("Building and loading model...")
     model = build_model(config, dataset_infos, datamodule, extra_features, domain_features, device)
     ckpt = torch.load(args.checkpoint, map_location=device)
     state_dict = ckpt["state_dict"]
     filtered = {k: v for k, v in state_dict.items() if not k.startswith("sampling_metrics.")}
     removed_keys = sorted(set(state_dict.keys()) - set(filtered.keys()))
     if removed_keys:
-        print(f"忽略无关权重 {len(removed_keys)} 个（如 sampling_metrics.*），确保前向兼容。")
+        print(f"Ignoring {len(removed_keys)} non-essential keys (e.g., sampling_metrics.*) for forward compatibility.")
     model.load_state_dict(filtered, strict=False)
     model.eval()
 
-    # 准备验证集索引：每类随机选 n_per_class
+    # Select validation indices: sample n_per_class per reaction class.
     val_csv = pd.read_csv(os.path.join(args.data_root, "raw", "uspto50k_val.csv"))
     class_col = val_csv["class"].values
     selected_indices: List[int] = []
@@ -229,7 +233,7 @@ def main():
         cls_pick = cls_indices[: args.n_per_class]
         selected_indices.extend(cls_pick)
     selected_indices = sorted(selected_indices)
-    print(f"每类 {args.n_per_class} 条，共选 {len(selected_indices)} 条验证样本。")
+    print(f"Selected {len(selected_indices)} validation samples ({args.n_per_class} per class).")
 
     val_dataset = datamodule.dataloaders["val"].dataset
     dataset_ids = val_dataset.data.idx.view(-1).cpu().numpy()
@@ -243,9 +247,9 @@ def main():
         else:
             matched_positions.append(pos)
     if missing_ids:
-        print(f"警告: {len(missing_ids)} 个选中样本在处理后数据集中缺失，将被跳过。例如缺失首个 id={missing_ids[0]}.")
+        print(f"Warning: {len(missing_ids)} selected ids are missing in the processed dataset and will be skipped (e.g., id={missing_ids[0]}).")
     if not matched_positions:
-        raise RuntimeError("选中的验证样本在处理后数据集中全部缺失，无法继续。")
+        raise RuntimeError("All selected validation ids are missing in the processed dataset; cannot continue.")
     subset = Subset(val_dataset, matched_positions)
     loader = GeoDataLoader(
         subset,
@@ -254,7 +258,7 @@ def main():
         shuffle=False,
     )
 
-    # 原子类型映射：使用 dataset_infos.atom_encoder
+    # Atom type indices (from dataset_infos.atom_encoder)
     target_atom_idx = torch.tensor(
         [dataset_infos.atom_encoder['N'], dataset_infos.atom_encoder['C'], dataset_infos.atom_encoder['O']],
         device=device,
@@ -267,7 +271,7 @@ def main():
     }
     layer_idx = args.layer
 
-    print("开始抽取节点表征（t=0/350/500）...")
+    print("Extracting node representations (t=0/350/500)...")
     for batch in tqdm(loader, desc="Val batches"):
         batch = batch.to(device)
 
@@ -310,7 +314,7 @@ def main():
                             sample_ids=sample_ids, bucket=buckets["t350"],
                             layer_idx=layer_idx)
 
-    print("拼接并保存...")
+    print("Concatenating and saving...")
     output = {}
     for key, val in buckets.items():
         output[key] = {
@@ -322,7 +326,7 @@ def main():
         print(f"{key}: {output[key]['features'].shape[0]} nodes")
 
     torch.save(output, args.output)
-    print(f"已保存到 {args.output}")
+    print(f"Saved to {args.output}")
 
 
 if __name__ == "__main__":

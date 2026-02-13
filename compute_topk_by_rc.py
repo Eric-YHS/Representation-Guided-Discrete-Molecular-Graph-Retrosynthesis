@@ -13,15 +13,17 @@ from evaluate_topk import (
 
 
 def load_rc_mapping(mapping_path: Path) -> pd.DataFrame:
-    """从映射文件中读取 is_muilti_rc 标签，并生成按行顺序编号的 product_index。"""
+    """Load is_muilti_rc labels from a mapping CSV and create a row-aligned product_index."""
     df = pd.read_csv(mapping_path)
     if 'is_muilti_rc' not in df.columns:
-        raise ValueError('映射文件缺少 is_muilti_rc 列。')
+        raise ValueError("Mapping file is missing required column 'is_muilti_rc'.")
 
     rc_series = pd.to_numeric(df['is_muilti_rc'], errors='coerce')
     if rc_series.isna().any():
         invalid_count = int(rc_series.isna().sum())
-        raise ValueError(f'is_muilti_rc 列存在 {invalid_count} 个无法转换的值，请检查输入。')
+        raise ValueError(
+            f"Column 'is_muilti_rc' has {invalid_count} non-numeric values; please check the input mapping file."
+        )
 
     mapping = pd.DataFrame(
         {
@@ -37,10 +39,10 @@ def evaluate_single_file(
     rc_mapping: pd.DataFrame,
     topk: Iterable[int],
 ) -> List[Dict[str, object]]:
-    """对单个预测结果 CSV，按 RC 标签分组计算 Top-K 准确率。"""
+    """Compute Top-K accuracy grouped by RC label for a single predictions CSV."""
     df = pd.read_csv(csv_path)
     if df.empty:
-        raise ValueError(f"文件 {csv_path} 为空")
+        raise ValueError(f"File is empty: {csv_path}")
 
     ensure_canonical_columns(df)
     product_order = (
@@ -54,14 +56,14 @@ def evaluate_single_file(
         min_len = min(len(product_order), len(rc_mapping))
         if len(product_order) > len(rc_mapping):
             print(
-                f"警告: {csv_path.name} 中的产物数量 {len(product_order)} 超过映射覆盖 {len(rc_mapping)}，"
-                f"仅对前 {min_len} 个产物计算 RC。"
+                f"Warning: {csv_path.name} has {len(product_order)} unique products, "
+                f"but mapping covers {len(rc_mapping)} rows; using the first {min_len} products."
             )
             product_order = product_order.iloc[:min_len].copy()
         else:
             print(
-                f"警告: 映射文件仅提供 {len(rc_mapping)} 个 RC 标签，"
-                f"{csv_path.name} 仅前 {min_len} 个产物会参与计算。"
+                f"Warning: mapping provides {len(rc_mapping)} RC labels, "
+                f"but {csv_path.name} has only {len(product_order)} products; using the first {min_len} mapping rows."
             )
             rc_mapping = rc_mapping.iloc[:min_len].copy()
 
@@ -75,7 +77,7 @@ def evaluate_single_file(
     if missing_products:
         unique_missing = df.loc[df['is_muilti_rc'].isna(), 'product'].nunique()
         raise ValueError(
-            f"顺序对齐后仍有 {unique_missing} 个产物缺少 RC 标签，请检查输入。"
+            f"After row-alignment, {unique_missing} products are still missing RC labels; please check the inputs."
         )
 
     df['is_muilti_rc'] = df['is_muilti_rc'].astype(int)
@@ -104,7 +106,7 @@ def evaluate_single_file(
                 }
             )
 
-        print(f"\n文件 {csv_path.name} | RC={rc_value} | 产物数: {total_products}")
+        print(f"\nFile {csv_path.name} | RC={rc_value} | Products: {total_products}")
         for entry in report:
             print(
                 f"Top-{entry['top_k']:<3} : hits={entry['hits']:<5} "
@@ -117,57 +119,57 @@ def evaluate_single_file(
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
-            '基于 evaluate_topk.py 按 is_muilti_rc 分组，使用频率排序计算 Top-K 准确率。'
+            "Compute frequency-ranked Top-K accuracy grouped by is_muilti_rc labels (via evaluate_topk.py)."
         )
     )
-    # RC 映射文件（单个）
+    # RC mapping file
     parser.add_argument(
         '--mapping',
         type=Path,
         required=True,
-        help='RC 映射文件 CSV，需包含 is_muilti_rc 列。',
+        help="Mapping CSV containing an 'is_muilti_rc' column.",
     )
-    # 要评估的预测结果 CSV（一个或多个）
+    # Prediction CSVs to evaluate
     parser.add_argument(
         'csv_files',
         type=Path,
         nargs='+',
-        help='待评估的预测结果 CSV（一个或多个）。',
+        help='Prediction CSV file(s) to evaluate.',
     )
     parser.add_argument(
         '--topk',
         type=int,
         nargs='+',
         default=DEFAULT_TOPK,
-        help=f'要评估的 Top-K 列表，默认 {DEFAULT_TOPK}。',
+        help=f'Top-K values to evaluate (default: {DEFAULT_TOPK}).',
     )
     parser.add_argument(
         '--output',
         type=Path,
         default=None,
-        help='（可选）将按 RC 汇总的结果写入该 CSV 文件。',
+        help='Optional output CSV path for the aggregated report.',
     )
 
     args = parser.parse_args()
 
     rc_mapping = load_rc_mapping(args.mapping)
     if rc_mapping.empty:
-        raise ValueError('RC 映射结果为空，请检查输入数据。')
+        raise ValueError('RC mapping is empty; please check the input mapping file.')
 
     print(
-        f"已加载 {len(rc_mapping)} 个带 RC 标签的产物，开始评估..."
+        f"Loaded {len(rc_mapping)} RC-labeled rows; starting evaluation..."
     )
 
     aggregated: List[Dict[str, object]] = []
     for csv_path in args.csv_files:
-        print(f"\n===== 处理 {csv_path.name} =====")
+        print(f"\n===== Processing {csv_path.name} =====")
         file_results = evaluate_single_file(csv_path, rc_mapping, args.topk)
         aggregated.extend(file_results)
 
     if args.output and aggregated:
         output_df = pd.DataFrame(aggregated)
         output_df.to_csv(args.output, index=False)
-        print(f"\n结果已写入 {args.output}")
+        print(f"\nSaved report to {args.output}")
 
 
 if __name__ == '__main__':
