@@ -1,7 +1,6 @@
 # GRG (Representation-Guided Discrete Molecular Graph Retrosynthesis)
 #
 # This config matches the best configuration used in our paper.
-# It is equivalent to `configs/retrobridge.yaml` with a clearer experiment name.
 
 # General
 experiment_name: grg

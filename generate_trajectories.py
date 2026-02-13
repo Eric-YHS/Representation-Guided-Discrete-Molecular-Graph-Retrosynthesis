@@ -318,7 +318,7 @@ if __name__ == '__main__':
         description='Generate full latent trajectories during RetroBridge sampling.')
     parser.add_argument('--checkpoint', type=str, required=True,
                         help='Path to the model checkpoint.')
-    parser.add_argument('--config', type=str, default='configs/retrobridge.yaml',
+    parser.add_argument('--config', type=str, default='configs/grg.yaml',
                         help='Path to the base YAML config.')
     parser.add_argument('--output_dir', type=str, default='trajectory_data',
                         help='Directory to store trajectory files.')

@@ -32,7 +32,7 @@ from src.utils import set_deterministic
 
 def parse_args():
     parser = argparse.ArgumentParser(description="提取 REPA 节点表征（t=0/350/500）")
-    parser.add_argument("--config", type=str, default="configs/retrobridge.yaml", help="配置文件路径")
+    parser.add_argument("--config", type=str, default="configs/grg.yaml", help="配置文件路径")
     parser.add_argument("--checkpoint", type=str, required=True, help="REPA checkpoint 路径")
     parser.add_argument("--data_root", type=str, default="data/uspto50k", help="数据根目录")
     parser.add_argument("--n_per_class", type=int, default=100, help="每个 reaction class 采样多少条验证样本")

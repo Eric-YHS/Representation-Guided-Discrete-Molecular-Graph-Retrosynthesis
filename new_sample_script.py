@@ -259,7 +259,7 @@ if __name__ == '__main__':
         description='Sample with RetroBridge and rank predictions using alignment scores.')
     parser.add_argument('--checkpoint', type=str, required=True,
                         help='Path to the model checkpoint.')
-    parser.add_argument('--config', type=str, default='configs/retrobridge.yaml',
+    parser.add_argument('--config', type=str, default='configs/grg.yaml',
                         help='Path to the base YAML config.')
     parser.add_argument('--output_dir', type=str,
                         default='samples_reranked', help='Directory for CSV outputs.')

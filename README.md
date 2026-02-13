@@ -73,7 +73,7 @@ We do not vendor Uni-RXN in this repository. See `third_party/README.md` for set
 
 ## Training
 
-Recommended config: `configs/grg.yaml` (same hyperparameters as `configs/retrobridge.yaml`, but with a clearer name).
+Recommended config: `configs/grg.yaml`.
 
 ```bash
 python train.py --config configs/grg.yaml --model GRG
@@ -124,4 +124,3 @@ python evaluate_topk_frequency_mt.py outputs/samples/uspto50k_test/<your_samples
 ## License
 
 CC BY-NC 4.0 (see `LICENSE.txt`).
-

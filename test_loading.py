@@ -8,7 +8,7 @@ import os
 def main():
     # 设置参数
     checkpoint_path = "checkpoints/retrobridge_25_08_03_58_10/top_1_accuracy/epoch=549_top_1_accuracy=0.570.ckpt"
-    config_path = "configs/retrobridge.yaml"
+    config_path = "configs/grg.yaml"
     
     # 检查文件是否存在
     if not os.path.exists(checkpoint_path):
